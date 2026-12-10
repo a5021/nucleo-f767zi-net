@@ -1,0 +1,67 @@
+# nucleo-f767zi-net
+
+Bare-metal console and Ethernet bring-up for the NUCLEO-F767ZI (STM32F767ZIT6).
+
+No HAL, no CubeMX, no RTOS: own startup code, linker script, register-level
+drivers for USART3, MDIO, the Ethernet MAC/DMA, ARP, ICMP and a raw TCP probe.
+
+## Hardware
+
+| item | value |
+|---|---|
+| board | NUCLEO-F767ZI (MB1137), STM32F767ZIT6, 2 MB flash, 512 KB SRAM |
+| console | USART3 on PD8/PD9, exposed through the ST-LINK VCP, 115200 8N1 |
+| PHY | onboard LAN8742A, RMII: PA1 REF_CLK, PA2 MDIO, PA7 CRS_DV, PC1 MDC, PC4 RXD0, PC5 RXD1, PG11 TX_EN, PG13 TXD0, PB13 TXD1 |
+| flash | `pyocd flash -t stm32f767zi --format elf build/f767.elf` |
+
+Both L1 caches are disabled: I-cache on this chip hangs the core.
+
+## Build
+
+```
+make            # build/f767.elf, .bin, .hex
+make flash      # flash with pyocd
+make host-test  # unit test for the line editor on the host
+```
+
+Requires `arm-none-eabi-gcc`.
+
+## Console
+
+Line editing with arrows, Home/End, Ctrl-A/E/U/K/W/L/C, a history ring and Tab
+completion. `help` lists every command.
+
+Shell commands: `help`, `ver`, `echo`, `history`, `clear`, `uptime`, `mem`,
+`reset`.
+
+Network commands:
+
+| command | what it does |
+|---|---|
+| `ifconfig [ip]` | show or set the IPv4 address |
+| `mii [reg]` / `mii w reg val` | dump the PHY register map, or write one register |
+| `ping a.b.c.d [count]` | ICMP echo requests, one silent retry per packet |
+| `tcping a.b.c.d port [count]` | open a TCP port (SYN), report open/refused/timeout, close with RST |
+| `arp ip` | send one ARP request and wait for a reply |
+| `link [0\|1]` | stop or start the automatic PHY bring-up |
+| `linkstat` | PHY link duty cycle over 3 s |
+| `mdioscan [n]` | re-read PHY id/BMCR n thousand times, count mismatches |
+| `ethtest [n]` | MAC loopback, n frames |
+| `flapfix [0\|1]` | restart the PHY link after a 3 s receive stall (off: measured harmful) |
+| `rxrate [secs]` | frames received per second |
+| `modesweep` | 15 s per PHY mode: link duty and frames |
+| `mac fes dm` | force MAC speed/duplex from the console |
+| `sweep` | try every PHY speed/duplex with a matching MAC |
+| `anmon [secs]` | count autoneg pages received |
+| `rxpin`, `pins` | edge counts and levels of the RMII receive pins |
+
+## Status
+
+ARP, ICMP echo responder, ICMP echo requester, ARP cache and TCP SYN probing all
+work against a router and a PC NIC. Measured 95-99% ICMP success.
+
+Known limitation: the LAN8742A on this board never decodes an FLP page
+(`LPA` stays `0x0001`, BMSR link bit 0), so autonegotiation never completes and
+the link periodically goes silent for one to three seconds. The driver therefore
+forces 100M full duplex and keeps the MAC enabled regardless of the link bit.
+See the comments in `src/eth.c`.

@@ -1,0 +1,446 @@
+/* Minimal IPv4: ARP responder + ICMP echo responder.
+ * Enough to prove the MAC/DMA path end to end with a real ping.
+ */
+
+#include <stdint.h>
+#include "net.h"
+#include "eth.h"
+#include "bsp.h"
+#include "util.h"
+
+#define ETH_HDR 14u
+#define FRAME_MAX 1536u
+
+static uint8_t my_ip[4] = { 192, 168, 1, 50 };
+static uint8_t my_mac[6];
+static uint8_t rx_frame[FRAME_MAX];
+static uint8_t tx_frame[FRAME_MAX];
+static uint32_t n_arp, n_icmp, n_other;
+
+static uint16_t rd16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)v;
+}
+
+static uint32_t sum16(const uint8_t *p, uint32_t n, uint32_t sum)
+{
+    while (n > 1u) {
+        sum += rd16(p);
+        p += 2;
+        n -= 2;
+    }
+    if (n)
+        sum += (uint32_t)p[0] << 8;
+    return sum;
+}
+
+static uint16_t fold(uint32_t sum)
+{
+    while (sum >> 16)
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    return (uint16_t)~sum;
+}
+
+void net_init(void)
+{
+    eth_get_mac(my_mac);
+}
+
+void net_set_ip(const uint8_t ip[4])
+{
+    for (int i = 0; i < 4; i++)
+        my_ip[i] = ip[i];
+}
+
+const uint8_t *net_ip(void) { return my_ip; }
+const uint8_t *net_mac(void) { return my_mac; }
+
+uint32_t net_counters(uint32_t *arp, uint32_t *icmp, uint32_t *other)
+{
+    if (arp) *arp = n_arp;
+    if (icmp) *icmp = n_icmp;
+    if (other) *other = n_other;
+    return n_arp + n_icmp + n_other;
+}
+
+static void answer_arp(const uint8_t *req)
+{
+    uint8_t *f = tx_frame;
+
+    for (int i = 0; i < 6; i++) {
+        f[i] = req[6 + i];    /* dst = requester */
+        f[6 + i] = my_mac[i]; /* src = us */
+    }
+    wr16(f + 12, 0x0806);
+
+    uint8_t *a = f + ETH_HDR;
+    wr16(a + 0, 1);          /* htype: ethernet */
+    wr16(a + 2, 0x0800);     /* ptype: IPv4 */
+    a[4] = 6;
+    a[5] = 4;
+    wr16(a + 6, 2);          /* reply */
+    for (int i = 0; i < 6; i++) {
+        a[8 + i] = my_mac[i];    /* sha */
+        a[18 + i] = req[22 + i]; /* tha = requester sha */
+    }
+    for (int i = 0; i < 4; i++) {
+        a[14 + i] = my_ip[i];    /* spa */
+        a[24 + i] = req[28 + i]; /* tpa = requester spa */
+    }
+
+    eth_send(f, ETH_HDR + 28u);
+}
+
+static void answer_icmp(const uint8_t *req, uint32_t len)
+{
+    if (len < ETH_HDR + 20u + 8u)
+        return;
+
+    const uint8_t *ip = req + ETH_HDR;
+    uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+    if ((ip[0] >> 4) != 4u || ihl < 20u || len < ETH_HDR + ihl + 8u)
+        return;
+    if (ip[9] != 1u) /* not ICMP */
+        return;
+
+    const uint8_t *icmp = ip + ihl;
+    if (icmp[0] != 8u) /* only echo request */
+        return;
+
+    uint32_t icmp_len = rd16(ip + 2); /* total IP length */
+    if (icmp_len < ihl + 8u || icmp_len > len - ETH_HDR)
+        icmp_len = len - ETH_HDR;
+    icmp_len -= ihl;
+
+    uint8_t *f = tx_frame;
+    for (int i = 0; i < 6; i++) {
+        f[i] = req[6 + i];
+        f[6 + i] = my_mac[i];
+    }
+    wr16(f + 12, 0x0800);
+
+    uint8_t *oip = f + ETH_HDR;
+    for (uint32_t i = 0; i < ihl; i++)
+        oip[i] = ip[i];
+    for (int i = 0; i < 4; i++) {
+        oip[12 + i] = ip[16 + i]; /* src <- their dst */
+        oip[16 + i] = ip[12 + i]; /* dst <- their src */
+    }
+    oip[8] = 64;
+    wr16(oip + 10, 0);
+    wr16(oip + 10, fold(sum16(oip, ihl, 0)));
+
+    uint8_t *oic = oip + ihl;
+    for (uint32_t i = 0; i < icmp_len; i++)
+        oic[i] = icmp[i];
+    oic[0] = 0; /* echo reply */
+    wr16(oic + 2, 0);
+    wr16(oic + 2, fold(sum16(oic, icmp_len, 0)));
+
+    eth_send(f, ETH_HDR + ihl + icmp_len);
+}
+
+/* ---- outbound ARP + ICMP echo -------------------------------------- */
+
+static uint8_t peer_mac[6];
+static uint8_t peer_ip[4];
+
+static int ip_eq(const uint8_t a[4], const uint8_t b[4])
+{
+    for (int i = 0; i < 4; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
+}
+
+static void ip_cpy(uint8_t dst[4], const uint8_t src[4])
+{
+    for (int i = 0; i < 4; i++)
+        dst[i] = src[i];
+}
+
+/* Wait until a frame arrives, returning its length or -1 on timeout.
+   Link supervision keeps running: a command must not block the link task. */
+static int next_frame(uint32_t deadline)
+{
+    while ((int32_t)(deadline - g_ms) > 0) {
+        eth_link_task();
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len >= (int)ETH_HDR)
+            return len;
+    }
+    return -1;
+}
+
+static int arp_lookup(const uint8_t ip[4], uint32_t timeout_ms)
+{
+    uint8_t *f = tx_frame;
+
+    for (int i = 0; i < 6; i++)
+        f[i] = 0xFF;                      /* broadcast */
+    for (int i = 0; i < 6; i++)
+        f[6 + i] = my_mac[i];
+    wr16(f + 12, 0x0806);
+
+    uint8_t *a = f + ETH_HDR;
+    wr16(a + 0, 1);
+    wr16(a + 2, 0x0800);
+    a[4] = 6;
+    a[5] = 4;
+    wr16(a + 6, 1);                       /* request */
+    for (int i = 0; i < 6; i++) {
+        a[8 + i] = my_mac[i];
+        a[18 + i] = 0;
+    }
+    ip_cpy(&a[14], my_ip);
+    ip_cpy(&a[24], ip);
+    if (eth_send(f, ETH_HDR + 28u) < 0)
+        return -1;
+
+    uint32_t deadline = g_ms + timeout_ms;
+    for (;;) {
+        int len = next_frame(deadline);
+        if (len < 0)
+            return -1;
+        if (len < (int)(ETH_HDR + 28u) || rd16(rx_frame + 12) != 0x0806u)
+            continue;
+        const uint8_t *r = rx_frame + ETH_HDR;
+        if (rd16(r + 6) != 2u || !ip_eq(&r[24], my_ip) || !ip_eq(&r[14], ip))
+            continue;
+        for (int i = 0; i < 6; i++)
+            peer_mac[i] = r[8 + i];
+        return 0;
+    }
+}
+
+static int peer_ready(const uint8_t ip[4], uint32_t timeout_ms)
+{
+    static int have_peer;
+
+    if (have_peer && ip_eq(peer_ip, ip))
+        return 0;
+    if (arp_lookup(ip, timeout_ms) != 0)
+        return -1;
+    ip_cpy(peer_ip, ip);
+    have_peer = 1;
+    return 0;
+}
+
+int net_ping(const uint8_t ip[4], uint16_t seq, uint32_t timeout_ms,
+             uint32_t *rtt_ms)
+{
+    static const uint8_t payload[32] = { "0123456789abcdefghijklmnopqrstuv" };
+
+    if (peer_ready(ip, timeout_ms) != 0)
+        return -1;
+
+    const uint32_t iplen = 20u + 8u + sizeof payload;
+    uint8_t *f = tx_frame;
+
+    for (int i = 0; i < 6; i++) {
+        f[i] = peer_mac[i];
+        f[6 + i] = my_mac[i];
+    }
+    wr16(f + 12, 0x0800);
+
+    uint8_t *ip_h = f + ETH_HDR;
+    ip_h[0] = 0x45;
+    ip_h[1] = 0;
+    wr16(ip_h + 2, (uint16_t)iplen);
+    wr16(ip_h + 4, seq);                  /* id: unique per request */
+    wr16(ip_h + 6, 0);
+    ip_h[8] = 64;
+    ip_h[9] = 1;                          /* ICMP */
+    ip_h[10] = 0;
+    ip_h[11] = 0;
+    ip_cpy(&ip_h[12], my_ip);             /* src */
+    ip_cpy(&ip_h[16], ip);                /* dst */
+    wr16(ip_h + 10, fold(sum16(ip_h, 20u, 0)));
+
+    uint8_t *ic = ip_h + 20u;
+    ic[0] = 8;                            /* echo request */
+    ic[1] = 0;
+    wr16(ic + 2, 0);
+    wr16(ic + 4, 0x1234);                 /* identifier */
+    wr16(ic + 6, seq);
+    for (uint32_t i = 0; i < sizeof payload; i++)
+        ic[8 + i] = payload[i];
+    wr16(ic + 2, fold(sum16(ic, 8u + sizeof payload, 0)));
+
+    uint32_t t0 = g_ms;
+    if (eth_send(f, ETH_HDR + iplen) < 0)
+        return -1;
+
+    uint32_t deadline = t0 + timeout_ms;
+    for (;;) {
+        int len = next_frame(deadline);
+        if (len < 0)
+            return -1;
+        if (len < (int)(ETH_HDR + 28u) || rd16(rx_frame + 12) != 0x0800u)
+            continue;
+        const uint8_t *r = rx_frame + ETH_HDR;
+        uint32_t ihl = (uint32_t)(r[0] & 0x0Fu) * 4u;
+        if (r[9] != 1u || ihl < 20u || len < (int)(ETH_HDR + ihl + 8u))
+            continue;
+        const uint8_t *ri = r + ihl;
+        if (ri[0] != 0u || rd16(ri + 4) != 0x1234u || rd16(ri + 6) != seq)
+            continue;
+        if (!ip_eq(&r[12], ip))
+            continue;
+        if (rtt_ms)
+            *rtt_ms = g_ms - t0;
+        return 0;
+    }
+}
+
+/* ---- outbound TCP connect test ------------------------------------- */
+
+static uint16_t tcp_csum(const uint8_t *tcp, uint32_t len,
+                         const uint8_t *src, const uint8_t *dst)
+{
+    uint8_t ph[12];
+    for (int i = 0; i < 4; i++) {
+        ph[i] = src[i];
+        ph[4 + i] = dst[i];
+    }
+    ph[8] = 0;
+    ph[9] = 6;                    /* protocol: TCP */
+    wr16(ph + 10, (uint16_t)len);
+    return fold(sum16(tcp, len, sum16(ph, 12u, 0)));
+}
+
+static int tcp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
+                    uint32_t seq, uint32_t ack, uint8_t flags)
+{
+    const uint32_t iplen = 20u + 20u;
+    uint8_t *f = tx_frame;
+
+    for (int i = 0; i < 6; i++) {
+        f[i] = peer_mac[i];
+        f[6 + i] = my_mac[i];
+    }
+    wr16(f + 12, 0x0800);
+
+    uint8_t *h = f + ETH_HDR;
+    h[0] = 0x45;
+    h[1] = 0;
+    wr16(h + 2, (uint16_t)iplen);
+    wr16(h + 4, (uint16_t)seq);
+    wr16(h + 6, 0);
+    h[8] = 64;
+    h[9] = 6;                     /* TCP */
+    h[10] = 0;
+    h[11] = 0;
+    ip_cpy(&h[12], my_ip);
+    ip_cpy(&h[16], ip);
+    wr16(h + 10, fold(sum16(h, 20u, 0)));
+
+    uint8_t *t = h + 20u;
+    wr16(t + 0, sport);
+    wr16(t + 2, dport);
+    wr32(t + 4, seq);
+    wr32(t + 8, ack);
+    t[12] = 5u << 4;              /* data offset 5, no options */
+    t[13] = flags;
+    wr16(t + 14, 4096u);          /* window */
+    wr16(t + 16, 0);
+    wr16(t + 18, 0);
+    wr16(t + 16, tcp_csum(t, 20u, my_ip, ip));
+
+    return eth_send(f, ETH_HDR + iplen);
+}
+
+int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms,
+               uint32_t *rtt_ms)
+{
+    static uint16_t next_sport = 41000u;
+
+    if (peer_ready(ip, timeout_ms) != 0)
+        return -1;
+
+    uint16_t sport = next_sport++;
+    if (next_sport > 60000u)
+        next_sport = 41000u;
+    uint32_t isn = 0x10000000u + g_ms;
+
+    uint32_t t0 = g_ms;
+    if (tcp_send(ip, sport, port, isn, 0, 0x02) < 0)   /* SYN */
+        return -1;
+
+    uint32_t deadline = t0 + timeout_ms;
+    for (;;) {
+        int len = next_frame(deadline);
+        if (len < 0)
+            return -1;
+        if (len < (int)(ETH_HDR + 40u) || rd16(rx_frame + 12) != 0x0800u)
+            continue;
+        const uint8_t *r = rx_frame + ETH_HDR;
+        uint32_t ihl = (uint32_t)(r[0] & 0x0Fu) * 4u;
+        if (r[9] != 6u || ihl < 20u || len < (int)(ETH_HDR + ihl + 20u))
+            continue;
+        if (!ip_eq(&r[12], ip))
+            continue;
+        const uint8_t *t = r + ihl;
+        if (rd16(t + 0) != port || rd16(t + 2) != sport)
+            continue;
+        if (rtt_ms)
+            *rtt_ms = g_ms - t0;
+
+        uint8_t flags = t[13];
+        if (flags & 0x04u)                       /* RST: port closed */
+            return 1;
+        if ((flags & 0x12u) == 0x12u) {          /* SYN-ACK: open */
+            /* close our side immediately: RST|ACK, no state is kept */
+            tcp_send(ip, sport, port, isn + 1u, rd16(t + 4) * 65536u
+                     + rd16(t + 6) + 1u, 0x14);
+            return 0;
+        }
+    }
+}
+
+void net_poll(void)
+{
+    for (int budget = 0; budget < 8; budget++) {
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len < (int)ETH_HDR)
+            return;
+
+        uint16_t type = rd16(rx_frame + 12);
+
+        if (type == 0x0806u) {
+            const uint8_t *a = rx_frame + ETH_HDR;
+            int for_us = 1;
+            for (int i = 0; i < 4; i++)
+                if (a[24 + i] != my_ip[i]) /* TPA is at payload offset 24 */
+                    for_us = 0;
+            if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u && for_us) {
+                n_arp++;
+                answer_arp(rx_frame);
+            } else {
+                n_other++;
+            }
+        } else if (type == 0x0800u) {
+            const uint8_t *ip = rx_frame + ETH_HDR;
+            uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+            int ours = 1;
+            for (int i = 0; i < 4; i++)
+                if (ip[16 + i] != my_ip[i])
+                    ours = 0;
+            if (ours && ihl >= 20u && (uint32_t)len >= ETH_HDR + ihl + 8u &&
+                ip[9] == 1u && ip[ihl] == 8u) {
+                n_icmp++;
+                answer_icmp(rx_frame, (uint32_t)len);
+            } else {
+                n_other++;
+            }
+        } else {
+            n_other++;
+        }
+    }
+}

@@ -1,0 +1,13 @@
+build/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+
+# third-party reference sources and local scratch
+ref/
+backup/
+__pycache__/
+*.pyc

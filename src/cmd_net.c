@@ -1,0 +1,822 @@
+#include <stdint.h>
+#include "cmd.h"
+#include "bsp.h"
+#include "regs.h"
+#include "mdio.h"
+#include "eth.h"
+#include "net.h"
+
+#define MAC_BASE 0x40028000u
+#define MAC_CONFIG_LM (1u << 12)
+
+static const char *reg_name(unsigned r)
+{
+    static const char *names[32] = {
+        [0] = "BMCR", [1] = "BMSR", [2] = "PHYID1", [3] = "PHYID2",
+        [4] = "AUTONEG_ADV", [5] = "AUTONEG_LPA", [6] = "AUTONEG_EXP",
+        [17] = "MODE_CTRL", [18] = "SPECIAL_MODES", [24] = "TDR_PATTERN",
+        [25] = "TDR_CTRL", [26] = "SYM_ERR_CNT", [27] = "SPEC_STS",
+        [28] = "CABLE_LEN", [29] = "INTR_SRC", [30] = "INTR_MASK",
+        [31] = "SPEC_CTRL_STS",
+    };
+    return (r < 32 && names[r]) ? names[r] : "";
+}
+
+static void phy_dump(void)
+{
+    for (unsigned r = 0; r < 32; r++) {
+        uint16_t v = mdio_read(0, r);
+        uart_printf("%02u %04x %s\r\n", r, v, reg_name(r));
+    }
+}
+
+static int hexarg(const char *s, unsigned *out)
+{
+    unsigned v = 0;
+    int n = 0;
+    while (*s) {
+        unsigned d;
+        if (*s >= '0' && *s <= '9')
+            d = (unsigned)(*s - '0');
+        else if (*s >= 'a' && *s <= 'f')
+            d = 10u + (unsigned)(*s - 'a');
+        else if (*s >= 'A' && *s <= 'F')
+            d = 10u + (unsigned)(*s - 'A');
+        else
+            return -1;
+        v = (v << 4) | d;
+        s++;
+        n++;
+    }
+    *out = v;
+    return n ? 0 : -1;
+}
+
+static uint16_t mmd_read(unsigned devad, uint16_t addr)
+{
+    mdio_write(0, 13, (uint16_t)(devad & 0x1Fu));             /* function=addr */
+    mdio_write(0, 14, addr);
+    mdio_write(0, 13, (uint16_t)(0x4000u | (devad & 0x1Fu))); /* function=data */
+    return mdio_read(0, 14);
+}
+
+static void phy_scan(void)
+{
+    for (unsigned p = 0; p < 8; p++) {
+        uint16_t id1 = mdio_read(p, 2), id2 = mdio_read(p, 3);
+        int alive = (id1 != 0xFFFFu && id1 != 0x0000u);
+        uart_printf("phy%u id %04x:%04x%s\r\n", p, id1, id2,
+                    alive ? "  <- responds" : "");
+    }
+}
+
+/* TDR cable diagnostics (LAN8742A 3.8.9.1), meaningful with the link down. */
+static void phy_tdr(void)
+{
+    static const char *tn[4] = { "default/unknown", "shorted", "open", "matched" };
+    mdio_write(0, 25, 0x4000);
+    mdio_write(0, 25, 0xC000);
+
+    uint32_t t0 = g_ms;
+    while (g_ms - t0 < 1500u) {
+        uint16_t v = mdio_read(0, 25);
+        if (v & 0x0100u) {
+            uart_printf("tdr: %s, len code %u\r\n",
+                        tn[(v >> 9) & 3u], (unsigned)(v & 0xFFu));
+            return;
+        }
+    }
+    uart_puts("tdr: timeout (no analog response)\r\n");
+}
+
+/* Measure the RMII REF_CLK on PA1. PA1 is ETH_REF_CLK (AF11) in normal
+   operation; it is also TIM2_CH2 (AF1), so TIM2 is put in external clock
+   mode 1 and simply counts the incoming edges. The pin is switched back
+   afterwards, but the MAC loses its clock while measuring - run `reset`
+   once done. */
+int cmd_mii(int argc, char **argv)
+{
+    mdio_init();
+
+    if (argc >= 2 && argv[1][0] == 's' && argv[1][1] == 0) {
+        phy_scan();
+        return 0;
+    }
+    if (argc >= 2 && argv[1][0] == 't' && argv[1][1] == 0) {
+        phy_tdr();
+        return 0;
+    }
+    if (argc >= 3 && argv[1][0] == 'm') {
+        unsigned dev = 30, addr = 0;
+        if (argc < 4 || hexarg(argv[2], &dev) || hexarg(argv[3], &addr)) {
+            uart_puts("usage: mii m <dev> <addr>\r\n");
+            return 1;
+        }
+        uart_printf("mmd%u[%u] = %04x\r\n", dev, addr, mmd_read(dev, (uint16_t)addr));
+        return 0;
+    }
+
+    if (argc < 2) {
+        uint16_t id1 = mdio_read(0, 2), id2 = mdio_read(0, 3);
+        uint16_t bmsr = mdio_read(0, 1), bmcr = mdio_read(0, 0);
+        uint16_t sts = mdio_read(0, 31);
+        const char *speed = "n/a";
+        switch ((sts >> 2) & 7u) { /* HCDSPEED */
+        case 1: speed = "10M half";  break;
+        case 5: speed = "10M full";  break;
+        case 2: speed = "100M half"; break;
+        case 6: speed = "100M full"; break;
+        default: break;
+        }
+        uart_printf("phy0 id %04x:%04x %s\r\n", id1, id2,
+                    (id1 == 0x0007u && (id2 & 0xFFF0u) == 0xC130u)
+                        ? "LAN8742A" : "unknown");
+        uart_printf("link %s, aneg %s, hcdspeed %s (bmcr %04x reg31 %04x)\r\n",
+                    (bmsr & 0x0004u) ? "up" : "down",
+                    (sts & 0x1000u) ? "done" : "not done", speed, bmcr, sts);
+        phy_dump();
+        return 0;
+    }
+
+    if (argv[1][0] == 'w') { /* mii w <reg> <value> */
+        if (argc < 4) {
+            uart_puts("usage: mii w <reg> <value>\r\n");
+            return 1;
+        }
+        unsigned reg = 0, val = 0;
+        for (const char *p = argv[2]; *p; p++) {
+            if (*p < '0' || *p > '9') {
+                uart_puts("bad reg\r\n");
+                return 1;
+            }
+            reg = reg * 10u + (unsigned)(*p - '0');
+        }
+        for (const char *p = argv[3]; *p; p++) {
+            unsigned d;
+            if (*p >= '0' && *p <= '9')
+                d = (unsigned)(*p - '0');
+            else if (*p >= 'a' && *p <= 'f')
+                d = 10u + (unsigned)(*p - 'a');
+            else if (*p >= 'A' && *p <= 'F')
+                d = 10u + (unsigned)(*p - 'A');
+            else {
+                uart_puts("bad value\r\n");
+                return 1;
+            }
+            val = (val << 4) | d;
+        }
+        mdio_write(0, reg, (uint16_t)val);
+        uart_printf("wrote %04x to reg %u -> %04x\r\n", val, reg,
+                    mdio_read(0, reg));
+        return 0;
+    }
+
+    unsigned reg = 0;
+    for (const char *p = argv[1]; *p; p++) {
+        unsigned d;
+        if (*p >= '0' && *p <= '9')
+            d = (unsigned)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f')
+            d = 10u + (unsigned)(*p - 'a');
+        else if (*p >= 'A' && *p <= 'F')
+            d = 10u + (unsigned)(*p - 'A');
+        else {
+            uart_puts("bad reg\r\n");
+            return 1;
+        }
+        reg = (reg << 4) | d;
+    }
+    if (reg > 31) {
+        uart_puts("reg 0..31\r\n");
+        return 1;
+    }
+    uart_printf("%02u %04x %s\r\n", reg, mdio_read(0, reg), reg_name(reg));
+    return 0;
+}
+
+static int parse_ip(const char *s, uint8_t out[4])
+{
+    for (int part = 0; part < 4; part++) {
+        unsigned v = 0;
+        int digits = 0;
+        while (*s >= '0' && *s <= '9') {
+            v = v * 10u + (unsigned)(*s - '0');
+            s++;
+            if (++digits > 3 || v > 255u)
+                return -1;
+        }
+        if (!digits)
+            return -1;
+        out[part] = (uint8_t)v;
+        if (part < 3) {
+            if (*s != '.')
+                return -1;
+            s++;
+        }
+    }
+    return *s ? -1 : 0;
+}
+
+int cmd_ping(int argc, char **argv)
+{
+    uint8_t ip[4];
+    if (argc < 2 || parse_ip(argv[1], ip) != 0) {
+        uart_puts("usage: ping a.b.c.d [count]\r\n");
+        return 1;
+    }
+
+    unsigned count = 4;
+    if (argc >= 3) {
+        count = 0;
+        for (const char *p = argv[2]; *p >= '0' && *p <= '9'; p++)
+            count = count * 10u + (unsigned)(*p - '0');
+        if (count == 0)
+            count = 4;
+        if (count > 100)
+            count = 100;
+    }
+
+    unsigned ok = 0;
+    uint32_t best = 0xFFFFFFFFu, worst = 0, sum = 0;
+
+    for (unsigned i = 1; i <= count; i++) {
+        uint32_t rtt = 0;
+        int replied = 0;
+        /* The first request of a session is regularly dropped by the peer
+           (its ARP entry for us is stale), so retry once before calling it
+           lost. Reported RTT is the one of the successful attempt. */
+        for (int attempt = 0; attempt < 2 && !replied; attempt++)
+            replied = (net_ping(ip, (uint16_t)i, 1000u, &rtt) == 0);
+
+        if (replied) {
+            ok++;
+            sum += rtt;
+            if (rtt < best) best = rtt;
+            if (rtt > worst) worst = rtt;
+            uart_printf("reply from %u.%u.%u.%u seq %u time %u ms\r\n",
+                        ip[0], ip[1], ip[2], ip[3], i, (unsigned)rtt);
+        } else {
+            uart_printf("timeout seq %u\r\n", i);
+        }
+    }
+
+    uart_printf("ping %u.%u.%u.%u: %u/%u, loss %u%%",
+                ip[0], ip[1], ip[2], ip[3], ok, count,
+                (unsigned)(100u * (count - ok) / count));
+    if (ok)
+        uart_printf(", rtt min %u avg %u max %u ms",
+                    (unsigned)best, (unsigned)(sum / ok), (unsigned)worst);
+    uart_puts("\r\n");
+    return ok ? 0 : 1;
+}
+
+int cmd_tcping(int argc, char **argv)
+{
+    uint8_t ip[4];
+    if (argc < 3 || parse_ip(argv[1], ip) != 0) {
+        uart_puts("usage: tcping a.b.c.d port [count]\r\n");
+        return 1;
+    }
+
+    unsigned port = 0;
+    for (const char *p = argv[2]; *p >= '0' && *p <= '9'; p++)
+        port = port * 10u + (unsigned)(*p - '0');
+    if (port == 0 || port > 65535u) {
+        uart_puts("tcping: bad port\r\n");
+        return 1;
+    }
+
+    unsigned count = 4;
+    if (argc >= 4) {
+        count = 0;
+        for (const char *p = argv[3]; *p >= '0' && *p <= '9'; p++)
+            count = count * 10u + (unsigned)(*p - '0');
+        if (count == 0)
+            count = 4;
+        if (count > 100)
+            count = 100;
+    }
+
+    unsigned open = 0, closed = 0, lost = 0;
+    uint32_t best = 0xFFFFFFFFu, worst = 0, sum = 0;
+
+    for (unsigned i = 1; i <= count; i++) {
+        uint32_t rtt = 0;
+        int r = -1;
+        for (int attempt = 0; attempt < 2 && r < 0; attempt++)
+            r = net_tcping(ip, (uint16_t)port, 1000u, &rtt);
+
+        if (r == 0) {
+            open++;
+            sum += rtt;
+            if (rtt < best) best = rtt;
+            if (rtt > worst) worst = rtt;
+            uart_printf("open    %u.%u.%u.%u:%u time %u ms\r\n",
+                        ip[0], ip[1], ip[2], ip[3], port, (unsigned)rtt);
+        } else if (r == 1) {
+            closed++;
+            uart_printf("refused %u.%u.%u.%u:%u\r\n",
+                        ip[0], ip[1], ip[2], ip[3], port);
+        } else {
+            lost++;
+            uart_printf("timeout %u.%u.%u.%u:%u\r\n",
+                        ip[0], ip[1], ip[2], ip[3], port);
+        }
+    }
+
+    uart_printf("tcping %u.%u.%u.%u:%u: open %u refused %u timeout %u of %u",
+                ip[0], ip[1], ip[2], ip[3], port, open, closed, lost, count);
+    if (open)
+        uart_printf(", rtt min %u avg %u max %u ms",
+                    (unsigned)best, (unsigned)(sum / open), (unsigned)worst);
+    uart_puts("\r\n");
+    return open ? 0 : 1;
+}
+
+int cmd_ifconfig(int argc, char **argv)
+{
+    if (argc >= 2) {
+        uint8_t ip[4];
+        if (parse_ip(argv[1], ip) != 0) {
+            uart_puts("usage: ifconfig [a.b.c.d]\r\n");
+            return 1;
+        }
+        net_set_ip(ip);
+    }
+
+    const uint8_t *m = net_mac();
+    const uint8_t *ip = net_ip();
+    uint32_t rxo, rxd, txo, txe, arp, icmp, other;
+
+    eth_stats(&rxo, &rxd, &txo, &txe);
+    net_counters(&arp, &icmp, &other);
+
+    uart_printf("mac  %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+                m[0], m[1], m[2], m[3], m[4], m[5]);
+    uart_printf("ip   %u.%u.%u.%u/24\r\n", ip[0], ip[1], ip[2], ip[3]);
+    uart_printf("link %s\r\n", eth_link_up() ? "up" : "down");
+    uart_printf("rx %u (drop %u)  tx %u (err %u)  kick %u\r\n",
+                (unsigned)rxo, (unsigned)rxd, (unsigned)txo, (unsigned)txe,
+                (unsigned)eth_link_kicks());
+    uart_printf("arp %u  icmp %u  other %u\r\n",
+                (unsigned)arp, (unsigned)icmp, (unsigned)other);
+    return 0;
+}
+
+/* Send a 64-byte frame with a known pattern and see whether it comes back. */
+static int loop_try(int use_mac_lm)
+{
+    static uint8_t frame[64];
+    static uint8_t back[1600];
+    uint8_t mac[6];
+    int n, got = -1;
+    uint32_t t0;
+    uint32_t mac_old = REG32(MAC_BASE);
+    uint16_t bmcr = 0;
+
+    eth_get_mac(mac);
+    for (int i = 0; i < 6; i++) {
+        frame[i] = mac[i];
+        frame[6 + i] = mac[i];
+    }
+    frame[12] = 0x88;
+    frame[13] = 0xB5;
+    for (int i = 14; i < (int)sizeof frame; i++)
+        frame[i] = (uint8_t)(i * 7 + 3);
+
+    while (eth_recv(back, sizeof back) >= 0) {}
+
+    if (use_mac_lm) {
+        REG32(MAC_BASE) = mac_old | MAC_CONFIG_LM;
+    } else {
+        bmcr = mdio_read(0, 0);
+        mdio_write(0, 0, (uint16_t)(bmcr | 0x4000)); /* PHY loopback */
+    }
+
+    if (eth_send(frame, sizeof frame) != 0) {
+        uart_puts("  send failed\r\n");
+        goto out;
+    }
+
+    t0 = g_ms;
+    while (g_ms - t0 < 300u) {
+        n = eth_recv(back, sizeof back);
+        if (n >= 0) {
+            got = n;
+            break;
+        }
+    }
+
+    if (got < 0) {
+        uart_printf("  nothing came back (macdbgr %08x dmasr %08x)\r\n",
+                    (unsigned)REG32(0x40028034u), (unsigned)REG32(0x40029014u));
+    } else {
+        int same = got >= (int)sizeof frame;
+        for (int i = 0; same && i < (int)sizeof frame; i++)
+            if (back[i] != frame[i])
+                same = 0;
+        uart_printf("  got %d bytes, %s\r\n", got,
+                    same ? "identical" : "DIFFERENT");
+    }
+
+out:
+    REG32(MAC_BASE) = mac_old;
+    if (!use_mac_lm)
+        mdio_write(0, 0, bmcr);
+    return got;
+}
+
+int cmd_ethtest(int argc, char **argv)
+{
+    int n = 8;
+    int ok_phy = 0, ok_mac = 0;
+
+    if (argc >= 2) {
+        n = 0;
+        for (const char *p = argv[1]; *p >= '0' && *p <= '9'; p++)
+            n = n * 10 + (*p - '0');
+        if (n < 1) n = 1;
+    }
+    if (n > 200) n = 200;
+
+    for (int i = 0; i < n; i++)
+        if (loop_try(0) == 64) ok_phy++;
+    for (int i = 0; i < n; i++)
+        if (loop_try(1) == 64) ok_mac++;
+
+    uart_printf("phy loopback %d/%d\r\n", ok_phy, n);
+    uart_printf("mac loopback %d/%d\r\n", ok_mac, n);
+    return 0;
+}
+
+int cmd_rxpin(int argc, char **argv)
+{
+    int loop = (argc >= 2 && argv[1][0] == 'l');
+    uint16_t bmcr = 0;
+    static uint8_t frm[64];
+
+    uint32_t a_moder = REG32(0x40020000u), a_pupdr = REG32(0x4002000Cu);
+    uint32_t c_moder = REG32(0x40020800u), c_pupdr = REG32(0x4002080Cu);
+
+    REG32(0x40020000u) &= ~(3u << 14);
+    REG32(0x4002000Cu) &= ~(3u << 14);
+    REG32(0x40020800u) &= ~((3u << 8) | (3u << 10));
+    REG32(0x4002080Cu) &= ~((3u << 8) | (3u << 10));
+
+    if (loop) {
+        uint8_t mac[6];
+        eth_get_mac(mac);
+        for (int i = 0; i < 6; i++) { frm[i] = mac[i]; frm[6 + i] = mac[i]; }
+        frm[12] = 0x88; frm[13] = 0xB5;
+        for (int i = 14; i < 64; i++) frm[i] = (uint8_t)(i * 5 + 1);
+        bmcr = mdio_read(0, 0);
+        mdio_write(0, 0, (uint16_t)(bmcr | 0x4000)); /* PHY loopback */
+    }
+
+    for (int round = 0; round < 3; round++) {
+        uint32_t t0 = g_ms, n4 = 0, n5 = 0, n7 = 0;
+        if (loop)
+            for (int k = 0; k < 8; k++)
+                eth_send(frm, sizeof frm);
+        uint32_t p4 = (REG32(0x40020810u) >> 4) & 1u;
+        uint32_t p5 = (REG32(0x40020810u) >> 5) & 1u;
+        uint32_t p7 = (REG32(0x40020010u) >> 7) & 1u;
+
+        while (g_ms - t0 < 1000u) {
+            uint32_t v4 = (REG32(0x40020810u) >> 4) & 1u;
+            uint32_t v5 = (REG32(0x40020810u) >> 5) & 1u;
+            uint32_t v7 = (REG32(0x40020010u) >> 7) & 1u;
+            if (v4 != p4) { n4++; p4 = v4; }
+            if (v5 != p5) { n5++; p5 = v5; }
+            if (v7 != p7) { n7++; p7 = v7; }
+        }
+        uart_printf("rxd0 %u  rxd1 %u  crs_dv %u\r\n",
+                    (unsigned)n4, (unsigned)n5, (unsigned)n7);
+    }
+
+    if (loop)
+        mdio_write(0, 0, bmcr);
+    REG32(0x40020000u) = a_moder;
+    REG32(0x4002000Cu) = a_pupdr;
+    REG32(0x40020800u) = c_moder;
+    REG32(0x4002080Cu) = c_pupdr;
+    return 0;
+}
+int cmd_arp(int argc, char **argv)
+{
+    static uint8_t rx[1600];
+    uint8_t ip[4];
+    uint8_t f[64];
+    const uint8_t *m = net_mac();
+    const uint8_t *me = net_ip();
+    uint32_t t0;
+    int n;
+
+    if (argc < 2 || parse_ip(argv[1], ip) != 0) {
+        uart_puts("usage: arp <a.b.c.d>\r\n");
+        return 1;
+    }
+
+    for (int i = 0; i < 64; i++)
+        f[i] = 0;
+    for (int i = 0; i < 6; i++) {
+        f[i] = 0xFF;
+        f[6 + i] = m[i];
+    }
+    f[12] = 0x08;
+    f[13] = 0x06;
+    uint8_t *a = f + 14;
+    a[0] = 0;
+    a[1] = 1;
+    a[2] = 0x08;
+    a[3] = 0x00;
+    a[4] = 6;
+    a[5] = 4;
+    a[6] = 0;
+    a[7] = 1; /* request */
+    for (int i = 0; i < 6; i++)
+        a[8 + i] = m[i];
+    for (int i = 0; i < 4; i++)
+        a[14 + i] = me[i];
+    for (int i = 0; i < 4; i++)
+        a[24 + i] = ip[i];
+
+    if (eth_send(f, 42) != 0) {
+        uart_puts("send failed\r\n");
+        return 1;
+    }
+    uart_printf("arp request for %u.%u.%u.%u sent\r\n", ip[0], ip[1], ip[2], ip[3]);
+
+    for (t0 = g_ms; g_ms - t0 < 1500u;) {
+        n = eth_recv(rx, sizeof rx);
+        if (n < 42)
+            continue;
+        if (rx[12] == 0x08 && rx[13] == 0x06 && rx[14 + 7] == 2) {
+            const uint8_t *r = rx + 14;
+            uart_printf("reply from %u.%u.%u.%u  mac %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+                        r[14], r[15], r[16], r[17],
+                        r[8], r[9], r[10], r[11], r[12], r[13]);
+            return 0;
+        }
+    }
+    uart_puts("no arp reply in 1.5 s\r\n");
+    return 1;
+}
+int cmd_pins(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    uint32_t a_moder = REG32(0x40020000u), a_pupdr = REG32(0x4002000Cu);
+    uint32_t c_moder = REG32(0x40020800u), c_pupdr = REG32(0x4002080Cu);
+
+    REG32(0x40020000u) &= ~(3u << 14);
+    REG32(0x4002000Cu) &= ~(3u << 14);
+    REG32(0x40020800u) &= ~((3u << 8) | (3u << 10));
+    REG32(0x4002080Cu) &= ~((3u << 8) | (3u << 10));
+
+    unsigned a7 = 0, c4 = 0, c5 = 0;
+    for (int i = 0; i < 400; i++) {
+        uint32_t c = REG32(0x40020810u);
+        uint32_t a = REG32(0x40020010u);
+        a7 += (a >> 7) & 1u;
+        c4 += (c >> 4) & 1u;
+        c5 += (c >> 5) & 1u;
+    }
+    uart_printf("PA7(CRS_DV)=%u/400  PC4(RXD0)=%u/400  PC5(RXD1)=%u/400\r\n",
+                a7, c4, c5);
+
+    REG32(0x40020000u) = a_moder;
+    REG32(0x4002000Cu) = a_pupdr;
+    REG32(0x40020800u) = c_moder;
+    REG32(0x4002080Cu) = c_pupdr;
+    return 0;
+}
+int cmd_flapfix(int argc, char **argv)
+{
+    if (argc >= 2)
+        eth_flapfix = (argv[1][0] != '0');
+    uart_printf("flapfix %s (PHY link restart after a 3 s receive stall)\r\n",
+                eth_flapfix ? "on" : "off");
+    return 0;
+}
+int cmd_link(int argc, char **argv)
+{
+    if (argc >= 2)
+        eth_link_auto = (argv[1][0] != '0');
+    uart_printf("link auto %s", eth_link_auto ? "on" : "off");
+    uart_printf("  (link %s)\r\n", eth_link_up() ? "up" : "down");
+    return 0;
+}
+int cmd_anmon(int argc, char **argv)
+{
+    unsigned secs = (argc >= 2) ? (unsigned)argv[1][0] - '0' : 10u;
+
+    eth_link_auto = 0;
+    mdio_write(0, 18, 0x60E0);
+    mdio_write(0, 0, 0x8000);
+    for (uint32_t t = g_ms; g_ms - t < 50u;)
+        if (!(mdio_read(0, 0) & 0x8000u))
+            break;
+    mdio_write(0, 4, 0x01E1);
+    mdio_write(0, 0, 0x3300); /* autoneg on + restart */
+
+    uart_puts("anmon: counting FLP pages for a while (MDIO only)\r\n");
+
+    unsigned pages = 0, energy = 0, samples = 0;
+    uint32_t t0 = g_ms;
+    while (g_ms - t0 < secs * 1000u) {
+        uint16_t exp = mdio_read(0, 6);   /* bit1 = page received (LH) */
+        if (exp & 0x0002u)
+            pages++;
+        if (mdio_read(0, 17) & 0x0002u)   /* ENERGYON */
+            energy++;
+        samples++;
+        for (volatile uint32_t d = 0; d < 20000u; d++) {}
+    }
+
+    uart_printf("samples %u  pages %u  energyon %u/%u\r\n",
+                samples, pages, energy, samples);
+    uart_printf("bmsr %04x reg5 %04x reg6 %04x reg31 %04x\r\n",
+                mdio_read(0, 1), mdio_read(0, 5), mdio_read(0, 6),
+                mdio_read(0, 31));
+    return 0;
+}
+static void mac_speed(int speed100, int full)
+{
+    uint32_t cfg = (1u << 3) | (1u << 2);  /* TE | RE */
+    if (speed100)
+        cfg |= (1u << 14); /* FES */
+    if (full)
+        cfg |= (1u << 11); /* DM */
+    REG32(0x40028000u) = cfg;
+}
+
+int cmd_sweep(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    static const struct { uint16_t bmcr; int s100; int full; const char *name; } t[] = {
+        { 0x0000, 0, 0, "10M half"   },
+        { 0x0100, 0, 1, "10M full"   },
+        { 0x2000, 1, 0, "100M half"  },
+        { 0x2100, 1, 1, "100M full"  },
+        { 0x3100, 0, 0, "autoneg"    },
+    };
+
+    eth_link_auto = 0;
+
+    for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
+        uint32_t r0, d0, t0, e0, r1, d1, t1, e1;
+
+        eth_stats(&r0, &d0, &t0, &e0);
+
+        mdio_write(0, 18, 0x60E0);
+        mdio_write(0, 0, 0x8000);
+        for (uint32_t k = g_ms; g_ms - k < 50u;)
+            if (!(mdio_read(0, 0) & 0x8000u))
+                break;
+        mdio_write(0, 4, 0x01E1);
+        mdio_write(0, 0, t[i].bmcr);
+        mac_speed(t[i].s100, t[i].full);
+
+        uint32_t w = g_ms;
+        while (g_ms - w < 3500u)
+            net_poll();
+
+        eth_stats(&r1, &d1, &t1, &e1);
+        uart_printf("%-9s bmsr %04x reg31 %04x  rx +%u  frames %u/%u\r\n",
+                    t[i].name, mdio_read(0, 1), mdio_read(0, 31),
+                    (unsigned)(r1 - r0), (unsigned)r1, (unsigned)d1);
+    }
+    return 0;
+}
+int cmd_mac(int argc, char **argv)
+{
+    int fes = (argc > 1 && argv[1][0] == '1');
+    int dm = (argc > 2 && argv[2][0] == '1');
+    uint32_t cfg = (1u << 3) | (1u << 2);
+    if (fes)
+        cfg |= (1u << 14);
+    if (dm)
+        cfg |= (1u << 11);
+    REG32(0x40028000u) = cfg;
+    uart_printf("mac %s %s-duplex\r\n", fes ? "100M" : "10M", dm ? "full" : "half");
+    return 0;
+}
+int cmd_linkstat(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    unsigned up = 0, n = 0, edges = 0;
+    int prev = -1;
+
+    uint32_t t0 = g_ms;
+    while (g_ms - t0 < 3000u) {
+        int v = (mdio_read(0, 1) & 0x0004u) ? 1 : 0;
+        for (volatile uint32_t d = 0; d < 300u; d++) {}
+        if (v)
+            up++;
+        if (prev >= 0 && v != prev)
+            edges++;
+        prev = v;
+        n++;
+    }
+    uart_printf("link up %u/%u (%.1f%%), %u transitions in 3 s\r\n",
+                up, n, n ? (100.0f * (float)up / (float)n) : 0.0f, edges);
+    return 0;
+}
+int cmd_rxrate(int argc, char **argv)
+{
+    unsigned secs = (argc >= 2) ? (unsigned)(argv[1][0] - '0') : 3u;
+    static uint8_t buf[1600];
+    uint32_t r0, d0, t0_, e0, r1, d1, t1, e1;
+    uint32_t frames = 0;
+
+    eth_stats(&r0, &d0, &t0_, &e0);
+    uint32_t t = g_ms;
+    while (g_ms - t < secs * 1000u)
+        while (eth_recv(buf, sizeof buf) >= 0)
+            frames++;
+
+    eth_stats(&r1, &d1, &t1, &e1);
+    uart_printf("rx %u in %us (%u drops)\r\n",
+                frames, secs, (unsigned)(d1 - d0));
+    return 0;
+}
+/* Read the same PHY registers many times. Constant values must never
+   change; if they do, the bit-banged MDIO link is unreliable and every
+   earlier "the link bit flaps" reading is suspect. */
+int cmd_mdioscan(int argc, char **argv)
+{
+    unsigned n = (argc >= 2) ? (unsigned)(argv[1][0] - '0') : 5u;
+    if (n < 1) n = 1;
+    if (n > 9) n = 9;
+    n *= 1000u;
+
+    uint16_t id1 = mdio_read(0, 2), id2 = mdio_read(0, 3);
+    uint16_t bmcr = mdio_read(0, 0);
+    unsigned bad1 = 0, bad2 = 0, bad0 = 0, up = 0;
+
+    for (unsigned i = 0; i < n; i++) {
+        if (mdio_read(0, 2) != id1) bad1++;
+        if (mdio_read(0, 3) != id2) bad2++;
+        if (mdio_read(0, 0) != bmcr) bad0++;
+        if (mdio_read(0, 1) & 0x0004u) up++;
+    }
+
+    uart_printf("mdio %u reads: id1 %04x bad %u, id2 %04x bad %u, bmcr %04x bad %u\r\n",
+                n, id1, bad1, id2, bad2, bmcr, bad0);
+    uart_printf("bmsr link high %u/%u\r\n", up, n);
+    return 0;
+}
+
+int cmd_modesweep(int argc, char **argv)
+{
+    static uint8_t buf[1600];
+    static const struct { uint16_t bmcr; int s100; int full; const char *name; } t[] = {
+        { 0x0000, 0, 0, "10M half"  },
+        { 0x0100, 0, 1, "10M full"  },
+        { 0x2000, 1, 0, "100M half" },
+        { 0x2100, 1, 1, "100M full" },
+        { 0x3300, 0, 0, "autoneg"   },
+    };
+
+    eth_link_auto = 0;
+
+    for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
+        uint32_t cfg = (1u << 3) | (1u << 2);
+        unsigned up = 0, n = 0, edges = 0, frames = 0;
+        int prev = -1;
+
+        if (t[i].s100) cfg |= (1u << 14);
+        if (t[i].full) cfg |= (1u << 11);
+
+        mdio_write(0, 18, 0x60E0);
+        mdio_write(0, 0, 0x8000);
+        for (uint32_t k = g_ms; g_ms - k < 50u;)
+            if (!(mdio_read(0, 0) & 0x8000u))
+                break;
+        mdio_write(0, 4, 0x01E1);
+        mdio_write(0, 0, t[i].bmcr);
+        REG32(0x40028000u) = cfg;
+
+        uint32_t t0 = g_ms;
+        while (g_ms - t0 < 15000u) {
+            int v = (mdio_read(0, 1) & 0x0004u) ? 1 : 0;
+            if (v) up++;
+            if (prev >= 0 && v != prev) edges++;
+            prev = v;
+            n++;
+            while (eth_recv(buf, sizeof buf) >= 0)
+                frames++;
+            for (volatile uint32_t d = 0; d < 4000u; d++) {}
+        }
+
+        uart_printf("%-9s link %u/%u = %u%%  transitions %u  frames %u\r\n",
+                    t[i].name, up, n, n ? (up * 100u / n) : 0u, edges, frames);
+    }
+    return 0;
+}

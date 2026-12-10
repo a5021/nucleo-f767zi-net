@@ -1,0 +1,37 @@
+#ifndef CMD_H
+#define CMD_H
+
+typedef int (*cmd_fn)(int argc, char **argv);
+
+typedef struct {
+    const char *name;
+    const char *usage;
+    const char *help;
+    cmd_fn fn;
+} cmd_t;
+
+extern const cmd_t cmd_table[];
+extern const unsigned cmd_table_len;
+
+const cmd_t *cmd_find(const char *name);
+
+/* network commands, each in its own file */
+int cmd_mii(int argc, char **argv);
+int cmd_ping(int argc, char **argv);
+int cmd_tcping(int argc, char **argv);
+int cmd_ifconfig(int argc, char **argv);
+int cmd_ethtest(int argc, char **argv);
+int cmd_rxpin(int argc, char **argv);
+int cmd_arp(int argc, char **argv);
+int cmd_pins(int argc, char **argv);
+int cmd_flapfix(int argc, char **argv);
+int cmd_link(int argc, char **argv);
+int cmd_anmon(int argc, char **argv);
+int cmd_sweep(int argc, char **argv);
+int cmd_mac(int argc, char **argv);
+int cmd_linkstat(int argc, char **argv);
+int cmd_rxrate(int argc, char **argv);
+int cmd_modesweep(int argc, char **argv);
+int cmd_mdioscan(int argc, char **argv);
+
+#endif
