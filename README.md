@@ -5,6 +5,8 @@ Bare-metal console and Ethernet bring-up for the NUCLEO-F767ZI (STM32F767ZIT6).
 No HAL, no CubeMX, no RTOS: own startup code, linker script, register-level
 drivers for USART3, MDIO, the Ethernet MAC/DMA, ARP, ICMP and a raw TCP probe.
 
+MIT licensed, see [LICENSE](LICENSE).
+
 ## Hardware
 
 | item | value |
