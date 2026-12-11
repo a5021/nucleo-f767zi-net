@@ -4,6 +4,7 @@
 #include "history.h"
 #include "util.h"
 #include "regs.h"
+#include "adc.h"
 
 extern uint32_t _seth, _eeth, _sbss, _ebss, _estack;
 
@@ -67,6 +68,21 @@ static int cmd_uptime(int argc, char **argv)
     return 0;
 }
 
+static int cmd_vdd(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    uint32_t mv = 0, raw = 0;
+
+    if (vdd_mv(&mv, &raw) != 0) {
+        uart_puts("vdd: ADC read failed\r\n");
+        return 1;
+    }
+    uart_printf("vdd: %u mV (%u.%02u V), vrefint raw %u\r\n",
+                mv, mv / 1000u, (mv / 10u) % 100u, raw);
+    return 0;
+}
+
 static int cmd_mem(int argc, char **argv)
 {
     (void)argc;
@@ -100,6 +116,7 @@ const cmd_t cmd_table[] = {
     {"history", "history", "show command history", cmd_history},
     {"clear", "clear", "clear the screen", cmd_clear},
     {"uptime", "uptime", "time since reset", cmd_uptime},
+    {"vdd", "vdd", "measure the 3.3 V rail through VREFINT", cmd_vdd},
     {"mem", "mem", "show memory layout", cmd_mem},
     {"mii", "mii [reg]|[w reg val]", "dump or poke LAN8742A PHY registers", cmd_mii},
     {"tdr", "tdr", "TDR cable test: open/short and distance per pair", cmd_tdr},

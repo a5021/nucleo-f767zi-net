@@ -33,8 +33,8 @@ Requires `arm-none-eabi-gcc`.
 Line editing with arrows, Home/End, Ctrl-A/E/U/K/W/L/C, a history ring and Tab
 completion. `help` lists every command.
 
-Shell commands: `help`, `ver`, `echo`, `history`, `clear`, `uptime`, `mem`,
-`reset`.
+Shell commands: `help`, `ver`, `echo`, `history`, `clear`, `uptime`, `vdd`,
+`mem`, `reset`.
 
 Network commands:
 
