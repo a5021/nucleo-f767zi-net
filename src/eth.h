@@ -8,6 +8,8 @@
 int  eth_init(const uint8_t mac[6]);
 int  eth_link_up(void);
 void eth_link_task(void);
+/* 1 when the MAC transmitter is enabled (eth_send will not drop the frame). */
+int  eth_tx_ready(void);
 extern int eth_link_auto;
 extern int eth_flapfix;
 void eth_get_mac(uint8_t out[6]);

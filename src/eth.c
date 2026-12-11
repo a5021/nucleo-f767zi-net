@@ -238,6 +238,11 @@ int eth_link_up(void)
     return phy_link();
 }
 
+int eth_tx_ready(void)
+{
+    return (MAC(MAC_CONFIG) & MAC_CONFIG_TE) != 0;
+}
+
 /* Non-blocking link supervision. Speed and duplex always come from the PHY
  * (reg 31 HCDSPEED), so this also works after parallel detection
  * (partner without autoneg => 10/100 half duplex). */
@@ -280,10 +285,10 @@ void eth_link_task(void)
                 if (full)     cfg |= MAC_CONFIG_DM;
                 MAC(MAC_CONFIG) = cfg | MAC_CONFIG_TE | MAC_CONFIG_RE;
                 link_is_up = 1;
-            } else if (!up && link_is_up) {
-                MAC(MAC_CONFIG) &= ~(MAC_CONFIG_TE | MAC_CONFIG_RE);
-                link_is_up = 0;
             }
+            /* Do not turn the MAC back off when the link bit drops: on this
+               unit it flaps at a 10-30 % duty cycle and gating TE/RE on it
+               kept the receiver dead most of the time. */
             return;
         }
 
