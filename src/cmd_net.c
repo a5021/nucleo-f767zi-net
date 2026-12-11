@@ -60,6 +60,14 @@ static uint16_t mmd_read(unsigned devad, uint16_t addr)
     return mdio_read(0, 14);
 }
 
+static void mmd_write(unsigned devad, uint16_t addr, uint16_t val)
+{
+    mdio_write(0, 13, (uint16_t)(devad & 0x1Fu));
+    mdio_write(0, 14, addr);
+    mdio_write(0, 13, (uint16_t)(0x4000u | (devad & 0x1Fu)));
+    mdio_write(0, 14, val);
+}
+
 static void phy_scan(void)
 {
     for (unsigned p = 0; p < 8; p++) {
@@ -70,23 +78,77 @@ static void phy_scan(void)
     }
 }
 
-/* TDR cable diagnostics (LAN8742A 3.8.9.1), meaningful with the link down. */
-static void phy_tdr(void)
+/* LAN8742A TDR cable diagnostics (datasheet 3.8.9.1). Auto-negotiation
+   and auto-MDIX must be off and the PHY forced to 100M full duplex
+   before the test starts; an active link drops while it runs. The 8-bit
+   channel length is metres of electrical length, scaled by the "unknown
+   cable" propagation constant (Table 3-8): 0.769 open, 0.793 short.
+   Only open and short faults have a valid length. */
+static const char *tdr_kind(unsigned t)
 {
-    static const char *tn[4] = { "default/unknown", "shorted", "open", "matched" };
-    mdio_write(0, 25, 0x4000);
-    mdio_write(0, 25, 0xC000);
+    static const char *k[4] = { "no echo (matched)", "short", "open", "matched" };
+    return k[t & 3u];
+}
 
-    uint32_t t0 = g_ms;
-    while (g_ms - t0 < 1500u) {
-        uint16_t v = mdio_read(0, 25);
-        if (v & 0x0100u) {
-            uart_printf("tdr: %s, len code %u\r\n",
-                        tn[(v >> 9) & 3u], (unsigned)(v & 0xFFu));
-            return;
+int cmd_tdr(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    mdio_init();
+    uint16_t ssi = mdio_read(0, 27);
+
+    /* Errata Module 1: functional revision A reports "open" for a
+       properly terminated cable. These vendor writes restore the Match
+       condition. Fixed in revision B, harmless there. */
+    mdio_write(0, 24, 0x9B9D);
+    mmd_write(30, 0x0B, 0x0249);
+    mmd_write(30, 0x0C, 0x0132);
+
+    /* TDR requires forced 100M full duplex with autoneg off. */
+    mdio_write(0, 0, 0x2100);
+    uart_puts("tdr: 100M full, autoneg off, link drops during the test\r\n");
+
+    for (unsigned pair = 0; pair < 2; pair++) {
+        static const char *pn[2] = { "TX pair (MDI)", "RX pair (MDIX)" };
+
+        /* AMDIXCTRL = 1 disables auto-MDIX, CH_SELECT picks the pair. */
+        mdio_write(0, 27, (uint16_t)(0x8000u | (pair ? 0x2000u : 0u)));
+        mdio_write(0, 25, 0x8000);       /* TDR enable (datasheet 3.8.9.1) */
+
+        uint32_t t0 = g_ms;
+        uint16_t v = 0;
+        for (;;) {
+            v = mdio_read(0, 25);
+            if (v & 0x0100u)             /* TDR Channel Status */
+                break;
+            if (g_ms - t0 > 2000u) {
+                uart_printf("  %s: no TDR response\r\n", pn[pair]);
+                break;
+            }
         }
+        if (!(v & 0x0100u))
+            continue;
+
+        unsigned kind = (v >> 9) & 3u;
+        unsigned code = v & 0xFFu;
+        uart_printf("  %s: %s", pn[pair], tdr_kind(kind));
+        if (kind == 1u || kind == 2u) {
+            if (code == 0) {
+                uart_puts(", length code 0 (below TDR resolution)");
+            } else {
+                unsigned p = (kind == 1u) ? 793u : 769u;
+                unsigned tenths = (code * p + 50u) / 100u;
+                uart_printf(", length code %u, about %u.%u m",
+                            code, tenths / 10u, tenths % 10u);
+            }
+        }
+        uart_puts("\r\n");
     }
-    uart_puts("tdr: timeout (no analog response)\r\n");
+
+    mdio_write(0, 27, ssi);              /* restore auto-MDIX */
+    uart_puts("tdr: done\r\n");
+    return 0;
 }
 
 /* Measure the RMII REF_CLK on PA1. PA1 is ETH_REF_CLK (AF11) in normal
@@ -100,10 +162,6 @@ int cmd_mii(int argc, char **argv)
 
     if (argc >= 2 && argv[1][0] == 's' && argv[1][1] == 0) {
         phy_scan();
-        return 0;
-    }
-    if (argc >= 2 && argv[1][0] == 't' && argv[1][1] == 0) {
-        phy_tdr();
         return 0;
     }
     if (argc >= 3 && argv[1][0] == 'm') {

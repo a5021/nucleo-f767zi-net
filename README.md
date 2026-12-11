@@ -42,6 +42,7 @@ Network commands:
 |---|---|
 | `ifconfig [ip]` | show or set the IPv4 address |
 | `mii [reg]` / `mii w reg val` | dump the PHY register map, or write one register |
+| `tdr` | TDR cable test: open/short per pair, distance is coarse (±5 m, 0 below resolution) |
 | `ping a.b.c.d [count]` | ICMP echo requests, one silent retry per packet |
 | `tcping a.b.c.d port [count]` | open a TCP port (SYN), report open/refused/timeout, close with RST |
 | `arp ip` | send one ARP request and wait for a reply |

@@ -102,6 +102,7 @@ const cmd_t cmd_table[] = {
     {"uptime", "uptime", "time since reset", cmd_uptime},
     {"mem", "mem", "show memory layout", cmd_mem},
     {"mii", "mii [reg]|[w reg val]", "dump or poke LAN8742A PHY registers", cmd_mii},
+    {"tdr", "tdr", "TDR cable test: open/short and distance per pair", cmd_tdr},
     {"ping", "ping a.b.c.d [count]", "send ICMP echo requests", cmd_ping},
     {"tcping", "tcping a.b.c.d port [count]", "open and close a TCP port", cmd_tcping},
     {"ifconfig", "ifconfig [ip]", "show or set the IPv4 address", cmd_ifconfig},

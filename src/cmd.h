@@ -17,6 +17,7 @@ const cmd_t *cmd_find(const char *name);
 
 /* network commands, each in its own file */
 int cmd_mii(int argc, char **argv);
+int cmd_tdr(int argc, char **argv);
 int cmd_ping(int argc, char **argv);
 int cmd_tcping(int argc, char **argv);
 int cmd_ifconfig(int argc, char **argv);
