@@ -47,6 +47,7 @@ Network commands:
 | `tcping a.b.c.d port [count]` | open a TCP port (SYN), report open/refused/timeout, close with RST |
 | `udprate tx ip [port] [secs]` / `udprate rx [port] [secs]` | UDP throughput, 1472-byte datagrams, payload Mbit/s |
 | `lldp [secs]` | show LLDP from the switch: chassis, port, system name, VLAN |
+| `arpscan a.b.c.d [count] [ms]` | find hosts by ARP replies, print IP and MAC |
 | `arp ip` | send one ARP request and wait for a reply |
 | `link [0\|1]` | stop or start the automatic PHY bring-up |
 | `linkstat` | PHY link duty cycle over 3 s |

@@ -22,6 +22,7 @@ int cmd_ping(int argc, char **argv);
 int cmd_tcping(int argc, char **argv);
 int cmd_udprate(int argc, char **argv);
 int cmd_lldp(int argc, char **argv);
+int cmd_arpscan(int argc, char **argv);
 int cmd_ifconfig(int argc, char **argv);
 int cmd_ethtest(int argc, char **argv);
 int cmd_rxpin(int argc, char **argv);

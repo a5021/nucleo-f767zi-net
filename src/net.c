@@ -177,7 +177,7 @@ static int next_frame(uint32_t deadline)
     return -1;
 }
 
-static int arp_lookup(const uint8_t ip[4], uint32_t timeout_ms)
+static int arp_send_request(const uint8_t ip[4])
 {
     uint8_t *f = tx_frame;
 
@@ -199,7 +199,12 @@ static int arp_lookup(const uint8_t ip[4], uint32_t timeout_ms)
     }
     ip_cpy(&a[14], my_ip);
     ip_cpy(&a[24], ip);
-    if (eth_send(f, ETH_HDR + 28u) < 0)
+    return eth_send(f, ETH_HDR + 28u);
+}
+
+static int arp_lookup(const uint8_t ip[4], uint32_t timeout_ms)
+{
+    if (arp_send_request(ip) < 0)
         return -1;
 
     uint32_t deadline = g_ms + timeout_ms;
@@ -542,6 +547,89 @@ int net_lldp_wait(uint32_t duration_ms, uint8_t *buf, uint32_t maxlen)
         return (int)n;
     }
     return 0;
+}
+
+/* ---- ARP scan ------------------------------------------------------- */
+
+static uint32_t ip_word(const uint8_t ip[4])
+{
+    return ((uint32_t)ip[0] << 24) | ((uint32_t)ip[1] << 16) |
+           ((uint32_t)ip[2] << 8) | ip[3];
+}
+
+static void word_ip(uint32_t v, uint8_t ip[4])
+{
+    ip[0] = (uint8_t)(v >> 24);
+    ip[1] = (uint8_t)(v >> 16);
+    ip[2] = (uint8_t)(v >> 8);
+    ip[3] = (uint8_t)v;
+}
+
+int net_arpscan(const uint8_t first[4], unsigned count, uint32_t wait_ms,
+                struct net_arp_entry *out, unsigned max)
+{
+    uint32_t lo = ip_word(first);
+    uint32_t hi = lo + count - 1u;
+    uint8_t ip[4];
+
+    /* After reset the MAC is off until eth_link_task has forced the PHY
+       (up to 5 s). Without this wait every probe below is dropped. */
+    uint32_t tw = g_ms;
+    while (!eth_tx_ready() && g_ms - tw < 6000u)
+        eth_link_task();
+
+    unsigned found = 0;
+    uint32_t t0 = g_ms;
+    uint32_t next = 0;
+
+    while (g_ms - t0 < wait_ms && found < max) {
+        /* Repeat the whole sweep: this PHY goes silent for seconds at a
+           time, so a single burst can be lost entirely. */
+        if (g_ms - t0 >= next) {
+            for (unsigned i = 0; i < count; i++) {
+                word_ip(lo + i, ip);
+                if (ip_eq(ip, my_ip))
+                    continue;
+                arp_send_request(ip);
+            }
+            next += 700u;
+        }
+
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len < (int)ETH_HDR) {
+            eth_link_task();
+            continue;
+        }
+        if (rd16(rx_frame + 12) != 0x0806u || (uint32_t)len < ETH_HDR + 28u)
+            continue;
+        const uint8_t *a = rx_frame + ETH_HDR;
+        uint16_t op = rd16(a + 6);
+
+        if (op == 1u && ip_eq(&a[24], my_ip)) {   /* someone asks for us */
+            n_arp++;
+            answer_arp(rx_frame);
+            continue;
+        }
+        if (op != 2u || !ip_eq(&a[24], my_ip))    /* not a reply to us */
+            continue;
+
+        uint32_t v = ip_word(&a[14]);
+        if (v < lo || v > hi)
+            continue;
+
+        unsigned dup = 0;
+        for (unsigned k = 0; k < found; k++)
+            if (ip_eq(out[k].ip, &a[14]))
+                dup = 1;
+        if (dup)
+            continue;
+
+        ip_cpy(out[found].ip, &a[14]);
+        for (int k = 0; k < 6; k++)
+            out[found].mac[k] = a[8 + k];
+        found++;
+    }
+    return (int)found;
 }
 
 void net_poll(void)

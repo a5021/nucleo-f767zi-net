@@ -570,6 +570,44 @@ int cmd_lldp(int argc, char **argv)
     return 0;
 }
 
+int cmd_arpscan(int argc, char **argv)
+{
+    static const char *usage = "usage: arpscan a.b.c.d [count] [ms]\r\n";
+    uint8_t first[4];
+
+    if (argc < 2 || parse_ip(argv[1], first) != 0) {
+        uart_puts(usage);
+        return 1;
+    }
+    unsigned count = (argc >= 3) ? decarg(argv[2]) : 254u;
+    unsigned wait = (argc >= 4) ? decarg(argv[3]) : 2000u;
+    if (count == 0 || count > 1024u)
+        count = 254u;
+    if (wait < 100u || wait > 30000u)
+        wait = 2000u;
+
+    static struct net_arp_entry hit[256];
+    unsigned max = count < 256u ? count : 256u;
+    unsigned n = (unsigned)net_arpscan(first, count, wait, hit, max);
+
+    uint32_t last = ((uint32_t)first[0] << 24) | ((uint32_t)first[1] << 16) |
+                    ((uint32_t)first[2] << 8) | first[3];
+    last += count - 1u;
+    uart_printf("arpscan %u.%u.%u.%u-%u.%u.%u.%u, %u ms\r\n",
+                first[0], first[1], first[2], first[3],
+                (unsigned)(last >> 24), (unsigned)((last >> 16) & 0xFFu),
+                (unsigned)((last >> 8) & 0xFFu), (unsigned)(last & 0xFFu),
+                wait);
+
+    for (unsigned i = 0; i < n; i++)
+        uart_printf("  %u.%u.%u.%u  %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+                    hit[i].ip[0], hit[i].ip[1], hit[i].ip[2], hit[i].ip[3],
+                    hit[i].mac[0], hit[i].mac[1], hit[i].mac[2],
+                    hit[i].mac[3], hit[i].mac[4], hit[i].mac[5]);
+    uart_printf("arpscan: %u host%s\r\n", n, n == 1u ? "" : "s");
+    return 0;
+}
+
 int cmd_ifconfig(int argc, char **argv)
 {
     if (argc >= 2) {

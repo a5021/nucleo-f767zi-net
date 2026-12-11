@@ -107,6 +107,7 @@ const cmd_t cmd_table[] = {
     {"tcping", "tcping a.b.c.d port [count]", "open and close a TCP port", cmd_tcping},
     {"udprate", "udprate tx a.b.c.d [port] [secs] | rx [port] [secs]", "UDP throughput test", cmd_udprate},
     {"lldp", "lldp [secs]", "show LLDP from the switch: chassis, port, VLAN", cmd_lldp},
+    {"arpscan", "arpscan a.b.c.d [count] [ms]", "find hosts by ARP replies", cmd_arpscan},
     {"ifconfig", "ifconfig [ip]", "show or set the IPv4 address", cmd_ifconfig},
     {"ethtest", "ethtest [n]", "PHY/MAC loopback self-test, n tries each (default 8)", cmd_ethtest},
     {"rxpin", "rxpin", "count edges on the RMII receive pins", cmd_rxpin},

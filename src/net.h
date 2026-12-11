@@ -28,4 +28,13 @@ uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
  * whole frame into buf; returns its length, 0 if none arrived. */
 int net_lldp_wait(uint32_t duration_ms, uint8_t *buf, uint32_t maxlen);
 
+/* ARP scan: request count consecutive addresses from first, then collect
+ * replies for wait_ms. Fills out[] with at most max hosts, returns count. */
+struct net_arp_entry {
+    uint8_t ip[4];
+    uint8_t mac[6];
+};
+int net_arpscan(const uint8_t first[4], unsigned count, uint32_t wait_ms,
+                struct net_arp_entry *out, unsigned max);
+
 #endif
