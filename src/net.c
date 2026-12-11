@@ -410,12 +410,28 @@ int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms,
 
 /* ---- UDP throughput test ------------------------------------------- */
 
+/* Route a destination through the gateway guess: the first host of our
+   subnet whenever the peer is not on the same /24. No real routing table. */
+static void next_hop(const uint8_t dst[4], uint8_t hop[4])
+{
+    if (dst[0] == my_ip[0] && dst[1] == my_ip[1] && dst[2] == my_ip[2]) {
+        ip_cpy(hop, dst);
+        return;
+    }
+    hop[0] = my_ip[0];
+    hop[1] = my_ip[1];
+    hop[2] = my_ip[2];
+    hop[3] = 1;
+}
+
 int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
                  const void *payload, uint32_t len)
 {
     static uint16_t ip_id;
+    uint8_t hop[4];
 
-    if (len > 1472u || peer_ready(ip, 1000u) != 0)
+    next_hop(ip, hop);
+    if (len > 1472u || peer_ready(hop, 1000u) != 0)
         return -1;
 
     uint32_t iplen = 20u + 8u + len;
@@ -444,8 +460,18 @@ int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
     wr16(u + 0, sport);
     wr16(u + 2, dport);
     wr16(u + 4, (uint16_t)(8u + len));
-    wr16(u + 6, 0);               /* checksum optional in IPv4 */
+    wr16(u + 6, 0);
     memcpy(u + 8, payload, len);
+
+    /* UDP checksum is optional in IPv4, but some resolvers drop datagrams
+       without one. Sum the pseudo-header, the UDP header and the payload. */
+    uint32_t sum = sum16(&h[12], 8u, 0);          /* src + dst */
+    sum += 17u + (uint32_t)(8u + len);
+    sum = sum16(u, 8u + len, sum);
+    uint16_t ck = fold(sum);
+    if (ck == 0)
+        ck = 0xFFFFu;
+    wr16(u + 6, ck);
 
     return eth_send(f, ETH_HDR + iplen);
 }
@@ -676,6 +702,139 @@ int net_wol(const uint8_t mac[6], const uint8_t dst[4], uint16_t port,
         if (eth_send(f, ETH_HDR + 20u + 8u + 102u) == 0)
             sent++;
     return sent;
+}
+
+/* ---- DNS ------------------------------------------------------------ */
+
+/* Skip a (possibly compressed) name; returns the offset just past it. */
+static uint32_t skip_name(const uint8_t *m, uint32_t n, uint32_t off)
+{
+    while (off < n) {
+        uint8_t b = m[off];
+        if (b == 0)
+            return off + 1u;
+        if ((b & 0xC0u) == 0xC0u)
+            return off + 2u;
+        off += 1u + b;
+    }
+    return 0;
+}
+
+int net_dns_a(const uint8_t server[4], const char *name, uint8_t out[4],
+              uint32_t timeout_ms, uint16_t *id_out, uint16_t dport)
+{
+    static uint8_t q[512];
+    uint32_t n = 0;
+    uint16_t id = (uint16_t)(0x1200u | (g_ms & 0xFFu));
+
+    q[n++] = (uint8_t)(id >> 8);
+    q[n++] = (uint8_t)id;
+    q[n++] = 0x01;                     /* recursion desired */
+    q[n++] = 0x00;
+    q[n++] = 0; q[n++] = 1;            /* one question */
+    for (int i = 0; i < 6; i++)
+        q[n++] = 0;                    /* no answers/authority/additional */
+
+    const char *p = name;
+    for (;;) {
+        unsigned l = 0;
+        while (p[l] && p[l] != '.')
+            l++;
+        if (l == 0 || l > 63u || n + l + 2u > sizeof q)
+            return -2;
+        q[n++] = (uint8_t)l;
+        for (unsigned i = 0; i < l; i++)
+            q[n++] = (uint8_t)p[i];
+        p += l;
+        if (*p != '.')
+            break;
+        p++;
+    }
+    q[n++] = 0;
+    q[n++] = 0; q[n++] = 1;            /* QTYPE A */
+    q[n++] = 0; q[n++] = 1;            /* QCLASS IN */
+
+    int src = net_udp_send(server, 5300u, dport, q, n);
+    if (src < 0)
+        return -1;
+
+    uint32_t t0 = g_ms;
+    while (g_ms - t0 < timeout_ms) {
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len < (int)ETH_HDR) {
+            eth_link_task();
+            continue;
+        }
+        uint16_t type = rd16(rx_frame + 12);
+
+        if (type == 0x0806u) {
+            const uint8_t *a = rx_frame + ETH_HDR;
+            if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                ip_eq(&a[24], my_ip)) {
+                n_arp++;
+                answer_arp(rx_frame);
+            }
+            continue;
+        }
+        if (type != 0x0800u)
+            continue;
+
+        const uint8_t *ip = rx_frame + ETH_HDR;
+        uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+        if (ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 8u)
+            continue;
+        if (!ip_eq(&ip[16], my_ip))
+            continue;
+
+        if (ip[9] == 1u && ip[ihl] == 8u) {
+            n_icmp++;
+            answer_icmp(rx_frame, (uint32_t)len);
+            continue;
+        }
+        if (ip[9] != 17u)
+            continue;
+
+        const uint8_t *u = ip + ihl;
+        if (rd16(u) != dport || rd16(u + 2) != 5300u)
+            continue;
+
+        const uint8_t *m = u + 8u;
+        uint32_t ml = (uint32_t)len - ETH_HDR - ihl - 8u;
+        if (ml < 12u || rd16(m) != id)
+            continue;
+        if (!(m[2] & 0x80u) || (m[3] & 0x0Fu) != 0u)
+            return -1;                 /* not a response, or an error */
+        if (id_out)
+            *id_out = id;
+
+        unsigned qd = ((unsigned)m[4] << 8) | m[5];
+        unsigned an = ((unsigned)m[6] << 8) | m[7];
+        uint32_t off = 12u;
+        for (unsigned i = 0; i < qd && off; i++) {
+            off = skip_name(m, ml, off);
+            if (off)
+                off += 4u;
+        }
+        for (unsigned i = 0; i < an && off && off + 10u <= ml; i++) {
+            off = skip_name(m, ml, off);
+            if (!off || off + 10u > ml)
+                break;
+            unsigned at = ((unsigned)m[off] << 8) | m[off + 1u];
+            unsigned rl = ((unsigned)m[off + 8u] << 8) | m[off + 9u];
+            off += 10u;
+            if (off + rl > ml)
+                break;
+            if (at == 1u && rl == 4u) {
+                for (int k = 0; k < 4; k++)
+                    out[k] = m[off + (uint32_t)k];
+                return 0;
+            }
+            off += rl;
+        }
+        return -1;                     /* no A record in the answer */
+    }
+    return -1;
 }
 
 void net_poll(void)

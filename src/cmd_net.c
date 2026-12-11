@@ -677,6 +677,49 @@ int cmd_wol(int argc, char **argv)
     return sent == (int)count ? 0 : 1;
 }
 
+int cmd_dns(int argc, char **argv)
+{
+    static const char *usage =
+        "usage: dns <name> [server] [port]\r\n"
+        "       server defaults to the first host of our subnet\r\n";
+    const uint8_t *me = net_ip();
+    uint8_t server[4] = { me[0], me[1], me[2], 1 };
+    uint8_t out[4];
+
+    if (argc < 2) {
+        uart_puts(usage);
+        return 1;
+    }
+    if (argc >= 3 && parse_ip(argv[2], server) != 0) {
+        uart_puts(usage);
+        return 1;
+    }
+
+    unsigned port = (argc >= 4) ? decarg(argv[3]) : 53u;
+    if (port == 0 || port > 65535u)
+        port = 53u;
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)   /* MAC off after reset */
+        eth_link_task();
+
+    uint16_t id = 0;
+    int rc = net_dns_a(server, argv[1], out, 2000u, &id, (uint16_t)port);
+    if (rc == -2) {
+        uart_printf("dns: name too long or malformed\r\n");
+        return 1;
+    }
+    if (rc != 0) {
+        uart_printf("dns: no A record for %s from %u.%u.%u.%u\r\n",
+                    argv[1], server[0], server[1], server[2], server[3]);
+        return 1;
+    }
+    uart_printf("dns: %s is %u.%u.%u.%u (%u ms, id %04x)\r\n",
+                argv[1], out[0], out[1], out[2], out[3],
+                (unsigned)(g_ms - t0), id);
+    return 0;
+}
+
 int cmd_ifconfig(int argc, char **argv)
 {
     if (argc >= 2) {

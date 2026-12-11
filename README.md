@@ -49,6 +49,7 @@ Network commands:
 | `lldp [secs]` | show LLDP from the switch: chassis, port, system name, VLAN |
 | `arpscan a.b.c.d [count] [ms]` | find hosts by ARP replies, print IP and MAC |
 | `wol mac [ip] [port] [count]` | send a Wake-on-LAN magic packet (UDP, default 255.255.255.255:9) |
+| `dns name [server]` | resolve a name to an IPv4 address over UDP/53 |
 | `arp ip` | send one ARP request and wait for a reply |
 | `link [0\|1]` | stop or start the automatic PHY bring-up |
 | `linkstat` | PHY link duty cycle over 3 s |

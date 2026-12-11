@@ -43,4 +43,9 @@ int net_arpscan(const uint8_t first[4], unsigned count, uint32_t wait_ms,
 int net_wol(const uint8_t mac[6], const uint8_t dst[4], uint16_t port,
             unsigned count);
 
+/* Resolve name to an IPv4 address through a DNS server (UDP port 53).
+ * 0 = resolved, -1 = no answer / no A record, -2 = name too long. */
+int net_dns_a(const uint8_t server[4], const char *name, uint8_t out[4],
+              uint32_t timeout_ms, uint16_t *id_out, uint16_t dport);
+
 #endif
