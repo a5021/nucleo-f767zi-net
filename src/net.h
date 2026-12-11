@@ -37,4 +37,10 @@ struct net_arp_entry {
 int net_arpscan(const uint8_t first[4], unsigned count, uint32_t wait_ms,
                 struct net_arp_entry *out, unsigned max);
 
+/* Wake-on-LAN: send count magic packets (6 x 0xFF + 16 x MAC) as UDP to
+ * dst:port. Use 255.255.255.255 or the subnet broadcast. Returns how many
+ * went out. */
+int net_wol(const uint8_t mac[6], const uint8_t dst[4], uint16_t port,
+            unsigned count);
+
 #endif

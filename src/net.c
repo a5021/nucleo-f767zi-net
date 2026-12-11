@@ -632,6 +632,52 @@ int net_arpscan(const uint8_t first[4], unsigned count, uint32_t wait_ms,
     return (int)found;
 }
 
+/* ---- Wake-on-LAN ---------------------------------------------------- */
+
+int net_wol(const uint8_t mac[6], const uint8_t dst[4], uint16_t port,
+            unsigned count)
+{
+    uint8_t *f = tx_frame;
+
+    for (int i = 0; i < 6; i++)
+        f[i] = 0xFF;
+    for (int i = 0; i < 6; i++)
+        f[6 + i] = my_mac[i];
+    wr16(f + 12, 0x0800);
+
+    uint8_t *h = f + ETH_HDR;
+    h[0] = 0x45;
+    h[1] = 0;
+    wr16(h + 2, 20u + 8u + 102u);
+    wr16(h + 4, 0);
+    wr16(h + 6, 0);
+    h[8] = 64;
+    h[9] = 17;
+    h[10] = 0;
+    h[11] = 0;
+    ip_cpy(&h[12], my_ip);
+    ip_cpy(&h[16], dst);
+    wr16(h + 10, fold(sum16(h, 20u, 0)));
+
+    uint8_t *u = h + 20u;
+    wr16(u + 0, 5000);
+    wr16(u + 2, port);
+    wr16(u + 4, 8u + 102u);
+    wr16(u + 6, 0);
+    uint8_t *p = u + 8u;
+    for (int i = 0; i < 6; i++)
+        p[i] = 0xFF;                  /* 6 x 0xFF */
+    for (unsigned k = 0; k < 16u; k++)
+        for (int i = 0; i < 6; i++)
+            p[6u + k * 6u + (unsigned)i] = mac[i];   /* 16 x MAC */
+
+    int sent = 0;
+    for (unsigned i = 0; i < count; i++)
+        if (eth_send(f, ETH_HDR + 20u + 8u + 102u) == 0)
+            sent++;
+    return sent;
+}
+
 void net_poll(void)
 {
     for (int budget = 0; budget < 8; budget++) {

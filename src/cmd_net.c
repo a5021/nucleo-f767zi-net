@@ -608,6 +608,75 @@ int cmd_arpscan(int argc, char **argv)
     return 0;
 }
 
+static int parse_mac(const char *s, uint8_t out[6])
+{
+    for (int i = 0; i < 6; i++) {
+        unsigned v = 0;
+        int d = 0;
+        while (d < 2 && *s && *s != ':' && *s != '-') {
+            char c = *s;
+            unsigned x;
+            if (c >= '0' && c <= '9')
+                x = (unsigned)(c - '0');
+            else if (c >= 'a' && c <= 'f')
+                x = 10u + (unsigned)(c - 'a');
+            else if (c >= 'A' && c <= 'F')
+                x = 10u + (unsigned)(c - 'A');
+            else
+                return -1;
+            v = (v << 4) | x;
+            s++;
+            d++;
+        }
+        if (d != 2)
+            return -1;
+        out[i] = (uint8_t)v;
+        if (i < 5) {
+            if (*s != ':' && *s != '-')
+                return -1;
+            s++;
+        }
+    }
+    return *s ? -1 : 0;
+}
+
+int cmd_wol(int argc, char **argv)
+{
+    static const char *usage =
+        "usage: wol aa:bb:cc:dd:ee:ff [ip] [port] [count]\r\n"
+        "       ip defaults to 255.255.255.255 (broadcast)\r\n";
+    uint8_t mac[6];
+    uint8_t dst[4] = { 255, 255, 255, 255 };
+
+    if (argc < 2 || parse_mac(argv[1], mac) != 0) {
+        uart_puts(usage);
+        return 1;
+    }
+    if (argc >= 3 && parse_ip(argv[2], dst) != 0) {
+        uart_puts(usage);
+        return 1;
+    }
+    unsigned port = (argc >= 4) ? decarg(argv[3]) : 9u;
+    unsigned count = (argc >= 5) ? decarg(argv[4]) : 3u;
+    if (port == 0 || port > 65535u)
+        port = 9u;
+    if (count == 0 || count > 20u)
+        count = 3u;
+
+    /* After reset the MAC is off until eth_link_task has forced the PHY. */
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)
+        eth_link_task();
+
+    int sent = net_wol(mac, dst, (uint16_t)port, count);
+    uart_printf("wol: %d/%u magic packet%s to %02x:%02x:%02x:%02x:%02x:%02x"
+                " via %u.%u.%u.%u, udp port %u\r\n",
+                sent, count, count == 1u ? "" : "s",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                dst[0], dst[1], dst[2], dst[3], port);
+    return sent == (int)count ? 0 : 1;
+}
+
 int cmd_ifconfig(int argc, char **argv)
 {
     if (argc >= 2) {
