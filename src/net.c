@@ -403,6 +403,97 @@ int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms,
     }
 }
 
+/* ---- UDP throughput test ------------------------------------------- */
+
+int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
+                 const void *payload, uint32_t len)
+{
+    static uint16_t ip_id;
+
+    if (len > 1472u || peer_ready(ip, 1000u) != 0)
+        return -1;
+
+    uint32_t iplen = 20u + 8u + len;
+    uint8_t *f = tx_frame;
+    for (int i = 0; i < 6; i++) {
+        f[i] = peer_mac[i];
+        f[6 + i] = my_mac[i];
+    }
+    wr16(f + 12, 0x0800);
+
+    uint8_t *h = f + ETH_HDR;
+    h[0] = 0x45;
+    h[1] = 0;
+    wr16(h + 2, (uint16_t)iplen);
+    wr16(h + 4, ++ip_id);
+    wr16(h + 6, 0);
+    h[8] = 64;
+    h[9] = 17;                    /* UDP */
+    h[10] = 0;
+    h[11] = 0;
+    ip_cpy(&h[12], my_ip);
+    ip_cpy(&h[16], ip);
+    wr16(h + 10, fold(sum16(h, 20u, 0)));
+
+    uint8_t *u = h + 20u;
+    wr16(u + 0, sport);
+    wr16(u + 2, dport);
+    wr16(u + 4, (uint16_t)(8u + len));
+    wr16(u + 6, 0);               /* checksum optional in IPv4 */
+    memcpy(u + 8, payload, len);
+
+    return eth_send(f, ETH_HDR + iplen);
+}
+
+uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
+                       uint32_t *frames, uint32_t *bytes)
+{
+    uint32_t nf = 0, nb = 0;
+    uint32_t t0 = g_ms;
+
+    while (g_ms - t0 < duration_ms) {
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len < (int)ETH_HDR) {
+            eth_link_task();
+            continue;
+        }
+        uint16_t type = rd16(rx_frame + 12);
+        if (type == 0x0806u) {
+            const uint8_t *a = rx_frame + ETH_HDR;
+            if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                ip_eq(&a[24], my_ip)) {
+                n_arp++;
+                answer_arp(rx_frame);
+            }
+            continue;
+        }
+        if (type != 0x0800u)
+            continue;
+
+        const uint8_t *ip = rx_frame + ETH_HDR;
+        uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+        if (ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 8u ||
+            !ip_eq(&ip[16], my_ip))
+            continue;
+
+        if (ip[9] == 1u && ip[ihl] == 8u) {
+            n_icmp++;
+            answer_icmp(rx_frame, (uint32_t)len);
+            continue;
+        }
+        if (ip[9] != 17u || rd16(ip + ihl + 2) != port)
+            continue;
+
+        nf++;
+        nb += (uint32_t)(len - ETH_HDR - ihl - 8u);
+    }
+
+    if (frames) *frames = nf;
+    if (bytes) *bytes = nb;
+    return g_ms - t0;
+}
+
 void net_poll(void)
 {
     for (int budget = 0; budget < 8; budget++) {

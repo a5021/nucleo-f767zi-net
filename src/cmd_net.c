@@ -391,6 +391,87 @@ int cmd_tcping(int argc, char **argv)
     return open ? 0 : 1;
 }
 
+static unsigned decarg(const char *s)
+{
+    unsigned v = 0;
+    while (*s >= '0' && *s <= '9')
+        v = v * 10u + (unsigned)(*s++ - '0');
+    return v;
+}
+
+static void udp_rate_line(const char *tag, uint32_t frames, uint32_t bytes,
+                          uint32_t ms)
+{
+    if (!ms)
+        ms = 1;
+    /* 32-bit only: no libgcc 64-bit division in this bare-metal build. */
+    uint32_t bps = (bytes / ms) * 1000u + ((bytes % ms) * 1000u) / ms;
+    uint32_t pps = (frames / ms) * 1000u + ((frames % ms) * 1000u) / ms;
+    uint32_t mbit100 = bps / 1250u;      /* bytes/s * 8 / 1e6, in 0.01 Mbit/s */
+    uart_printf("%s %u pkt, %u B in %u ms: %u pkt/s, %u.%02u Mbit/s payload\r\n",
+                tag, frames, bytes, ms, pps, mbit100 / 100u, mbit100 % 100u);
+}
+
+int cmd_udprate(int argc, char **argv)
+{
+    static const char *usage =
+        "usage: udprate tx a.b.c.d [port] [secs]\r\n"
+        "       udprate rx [port] [secs]\r\n";
+    uint16_t port = 5001;
+    unsigned secs = 5;
+
+    if (argc < 2) {
+        uart_puts(usage);
+        return 1;
+    }
+
+    if (argv[1][0] == 't' && argv[1][1] == 'x' && argv[1][2] == 0) {
+        uint8_t ip[4];
+        if (argc < 3 || parse_ip(argv[2], ip) != 0) {
+            uart_puts(usage);
+            return 1;
+        }
+        if (argc >= 4) port = (uint16_t)decarg(argv[3]);
+        if (argc >= 5) secs = decarg(argv[4]);
+        if (port == 0) port = 5001;
+        if (secs == 0 || secs > 60) secs = 5;
+
+        static uint8_t payload[1472];
+        for (unsigned i = 0; i < sizeof payload; i++)
+            payload[i] = (uint8_t)i;
+
+        uint32_t t0 = g_ms, frames = 0, bytes = 0, failed = 0;
+        while (g_ms - t0 < secs * 1000u) {
+            if (net_udp_send(ip, 5000, port, payload, sizeof payload) == 0) {
+                frames++;
+                bytes += sizeof payload;
+            } else {
+                failed++;
+            }
+            eth_link_task();
+        }
+        udp_rate_line("tx", frames, bytes, g_ms - t0);
+        if (failed)
+            uart_printf("   %u sends failed (link down?)\r\n", failed);
+        return 0;
+    }
+
+    if (argv[1][0] == 'r' && argv[1][1] == 'x' && argv[1][2] == 0) {
+        if (argc >= 3) port = (uint16_t)decarg(argv[2]);
+        if (argc >= 4) secs = decarg(argv[3]);
+        if (port == 0) port = 5001;
+        if (secs == 0 || secs > 60) secs = 5;
+
+        uint32_t frames = 0, bytes = 0;
+        uint32_t el = net_udp_count(port, secs * 1000u, &frames, &bytes);
+        udp_rate_line("rx", frames, bytes, el);
+        return 0;
+    }
+
+    uart_puts(usage);
+    return 1;
+}
+
 int cmd_ifconfig(int argc, char **argv)
 {
     if (argc >= 2) {

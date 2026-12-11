@@ -105,6 +105,7 @@ const cmd_t cmd_table[] = {
     {"tdr", "tdr", "TDR cable test: open/short and distance per pair", cmd_tdr},
     {"ping", "ping a.b.c.d [count]", "send ICMP echo requests", cmd_ping},
     {"tcping", "tcping a.b.c.d port [count]", "open and close a TCP port", cmd_tcping},
+    {"udprate", "udprate tx a.b.c.d [port] [secs] | rx [port] [secs]", "UDP throughput test", cmd_udprate},
     {"ifconfig", "ifconfig [ip]", "show or set the IPv4 address", cmd_ifconfig},
     {"ethtest", "ethtest [n]", "PHY/MAC loopback self-test, n tries each (default 8)", cmd_ethtest},
     {"rxpin", "rxpin", "count edges on the RMII receive pins", cmd_rxpin},

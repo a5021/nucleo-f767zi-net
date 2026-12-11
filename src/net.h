@@ -17,4 +17,11 @@ int net_ping(const uint8_t ip[4], uint16_t seq, uint32_t timeout_ms, uint32_t *r
  * (SYN-ACK), 1 = refused (RST), -1 = no answer. */
 int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms, uint32_t *rtt_ms);
 
+/* UDP throughput test: send one datagram, or count datagrams arriving on
+ * a local port for duration_ms (returns the elapsed time). */
+int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
+                 const void *payload, uint32_t len);
+uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
+                       uint32_t *frames, uint32_t *bytes);
+
 #endif

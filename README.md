@@ -45,6 +45,7 @@ Network commands:
 | `tdr` | TDR cable test: open/short per pair, distance is coarse (±5 m, 0 below resolution) |
 | `ping a.b.c.d [count]` | ICMP echo requests, one silent retry per packet |
 | `tcping a.b.c.d port [count]` | open a TCP port (SYN), report open/refused/timeout, close with RST |
+| `udprate tx ip [port] [secs]` / `udprate rx [port] [secs]` | UDP throughput, 1472-byte datagrams, payload Mbit/s |
 | `arp ip` | send one ARP request and wait for a reply |
 | `link [0\|1]` | stop or start the automatic PHY bring-up |
 | `linkstat` | PHY link duty cycle over 3 s |
