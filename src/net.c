@@ -494,6 +494,56 @@ uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
     return g_ms - t0;
 }
 
+/* ---- LLDP sniff ----------------------------------------------------- */
+
+int net_lldp_wait(uint32_t duration_ms, uint8_t *buf, uint32_t maxlen)
+{
+    uint32_t t0 = g_ms;
+
+    while (g_ms - t0 < duration_ms) {
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len < (int)ETH_HDR) {
+            eth_link_task();
+            continue;
+        }
+        uint16_t type = rd16(rx_frame + 12);
+        if (type == 0x8100u) {                /* 802.1Q tag */
+            if (len < (int)(ETH_HDR + 4u))
+                continue;
+            type = rd16(rx_frame + 16);
+        }
+        if (type == 0x0806u) {
+            const uint8_t *a = rx_frame + ETH_HDR;
+            if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                ip_eq(&a[24], my_ip)) {
+                n_arp++;
+                answer_arp(rx_frame);
+            }
+            continue;
+        }
+        if (type == 0x0800u) {
+            const uint8_t *ip = rx_frame + ETH_HDR;
+            uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+            if (ihl >= 20u && (uint32_t)len >= ETH_HDR + ihl + 8u &&
+                ip_eq(&ip[16], my_ip) && ip[9] == 1u && ip[ihl] == 8u) {
+                n_icmp++;
+                answer_icmp(rx_frame, (uint32_t)len);
+            }
+            continue;
+        }
+        if (type != 0x88CCu)
+            continue;
+
+        uint32_t n = (uint32_t)len;
+        if (n > maxlen)
+            n = maxlen;
+        memcpy(buf, rx_frame, n);
+        return (int)n;
+    }
+    return 0;
+}
+
 void net_poll(void)
 {
     for (int budget = 0; budget < 8; budget++) {

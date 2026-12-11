@@ -24,4 +24,8 @@ int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
 uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
                        uint32_t *frames, uint32_t *bytes);
 
+/* Wait up to duration_ms for an LLDP frame (VLAN tag allowed). Copies the
+ * whole frame into buf; returns its length, 0 if none arrived. */
+int net_lldp_wait(uint32_t duration_ms, uint8_t *buf, uint32_t maxlen);
+
 #endif

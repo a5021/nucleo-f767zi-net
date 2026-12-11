@@ -472,6 +472,104 @@ int cmd_udprate(int argc, char **argv)
     return 1;
 }
 
+static void lldp_print_text(const char *tag, const uint8_t *p, unsigned n)
+{
+    uart_printf("  %s: ", tag);
+    for (unsigned i = 0; i < n; i++)
+        uart_putc(p[i] >= 0x20u && p[i] < 0x7Fu ? (char)p[i] : '.');
+    uart_puts("\r\n");
+}
+
+static void lldp_print_id(const char *tag, const uint8_t *p, unsigned n)
+{
+    if (n == 0)
+        return;
+    unsigned sub = p[0];
+    const uint8_t *v = p + 1;
+    unsigned m = n - 1u;
+
+    if (sub == 4u && m == 6u) {          /* MAC address */
+        uart_printf("  %s: %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+                    tag, v[0], v[1], v[2], v[3], v[4], v[5]);
+        return;
+    }
+    lldp_print_text(tag, v, m);
+}
+
+int cmd_lldp(int argc, char **argv)
+{
+    unsigned secs = 35;
+
+    if (argc >= 2)
+        secs = decarg(argv[1]);
+    if (secs == 0 || secs > 120)
+        secs = 35;
+
+    static uint8_t f[1536];
+    uart_printf("lldp: listening %u s (a switch sends every 30 s)\r\n", secs);
+    int len = net_lldp_wait(secs * 1000u, f, sizeof f);
+    if (len <= 0) {
+        uart_puts("lldp: no frame. Managed switches send LLDP; unmanaged\r\n"
+                  "      switches and most home routers do not.\r\n");
+        return 0;
+    }
+
+    uint32_t off = 14u;
+    unsigned vlan = 0;
+    if (len >= 18 && f[12] == 0x81u && f[13] == 0x00u) {
+        vlan = ((unsigned)(f[14] & 0x0Fu) << 8) | f[15];
+        off = 18u;
+    }
+    uart_printf("lldp: %u B from %02x:%02x:%02x:%02x:%02x:%02x",
+                (unsigned)len, f[6], f[7], f[8], f[9], f[10], f[11]);
+    if (vlan)
+        uart_printf(", vlan %u", vlan);
+    uart_puts("\r\n");
+
+    unsigned ttl = 0;
+    while (off + 2u <= (uint32_t)len) {
+        unsigned h = ((unsigned)f[off] << 8) | f[off + 1u];
+        unsigned t = h >> 9;
+        unsigned tl = h & 0x1FFu;
+        off += 2u;
+        if (t == 0u || off + tl > (uint32_t)len)
+            break;
+        const uint8_t *v = f + off;
+
+        switch (t) {
+        case 1:
+            lldp_print_id("chassis", v, tl);
+            break;
+        case 2:
+            lldp_print_id("port", v, tl);
+            break;
+        case 3:
+            if (tl >= 2u)
+                ttl = ((unsigned)v[0] << 8) | v[1];
+            break;
+        case 4:
+            lldp_print_text("port desc", v, tl);
+            break;
+        case 5:
+            lldp_print_text("system", v, tl);
+            break;
+        case 6:
+            lldp_print_text("system desc", v, tl);
+            break;
+        case 8:
+            if (tl >= 6u && v[0] == 5u && v[1] == 1u)
+                uart_printf("  mgmt: %u.%u.%u.%u\r\n", v[2], v[3], v[4], v[5]);
+            break;
+        default:
+            break;
+        }
+        off += tl;
+    }
+    if (ttl)
+        uart_printf("  ttl: %u s\r\n", ttl);
+    return 0;
+}
+
 int cmd_ifconfig(int argc, char **argv)
 {
     if (argc >= 2) {
