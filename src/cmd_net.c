@@ -720,6 +720,63 @@ int cmd_dns(int argc, char **argv)
     return 0;
 }
 
+/* Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm). */
+static void unix_to_utc(uint32_t t, unsigned *y, unsigned *mo, unsigned *d,
+                        unsigned *h, unsigned *mi, unsigned *s)
+{
+    uint32_t days = t / 86400u;
+    uint32_t rem = t % 86400u;
+    *h = rem / 3600u;
+    *mi = (rem % 3600u) / 60u;
+    *s = rem % 60u;
+
+    uint32_t z = days + 719468u;
+    uint32_t era = z / 146097u;
+    uint32_t doe = z - era * 146097u;
+    uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
+    uint32_t yy = yoe + era * 400u;
+    uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
+    uint32_t mp = (5u * doy + 2u) / 153u;
+    uint32_t dd = doy - (153u * mp + 2u) / 5u + 1u;
+    uint32_t mm = mp < 10u ? mp + 3u : mp - 9u;
+
+    *y = mm <= 2u ? yy + 1u : yy;
+    *mo = mm;
+    *d = dd;
+}
+
+int cmd_sntp(int argc, char **argv)
+{
+    const uint8_t *me = net_ip();
+    uint8_t server[4] = { me[0], me[1], me[2], 1 };
+
+    if (argc >= 2 && parse_ip(argv[1], server) != 0) {
+        uart_puts("usage: sntp [server]\r\n"
+                  "       server is an IP; most routers serve ntp, this one\r\n"
+                  "       may not, try 216.239.35.0 or 162.159.200.1\r\n");
+        return 1;
+    }
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)   /* MAC off after reset */
+        eth_link_task();
+
+    uint32_t unix_now = 0, rtt = 0;
+    if (net_sntp(server, &unix_now, &rtt, 1000u) != 0) {
+        uart_printf("sntp: no answer from %u.%u.%u.%u\r\n",
+                    server[0], server[1], server[2], server[3]);
+        return 1;
+    }
+
+    unsigned y, mo, d, h, mi, s;
+    unix_to_utc(unix_now, &y, &mo, &d, &h, &mi, &s);
+    uart_printf("sntp: %04u-%02u-%02u %02u:%02u:%02u utc (unix %u)\r\n",
+                y, mo, d, h, mi, s, (unsigned)unix_now);
+    uart_printf("      from %u.%u.%u.%u, %u ms\r\n",
+                server[0], server[1], server[2], server[3], (unsigned)rtt);
+    return 0;
+}
+
 int cmd_ifconfig(int argc, char **argv)
 {
     if (argc >= 2) {

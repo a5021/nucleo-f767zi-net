@@ -48,4 +48,9 @@ int net_wol(const uint8_t mac[6], const uint8_t dst[4], uint16_t port,
 int net_dns_a(const uint8_t server[4], const char *name, uint8_t out[4],
               uint32_t timeout_ms, uint16_t *id_out, uint16_t dport);
 
+/* SNTP: ask server for the time (UDP port 123). Returns the UTC Unix time
+ * in unix_out and the elapsed time in rtt_ms. 0 = ok, -1 = no answer. */
+int net_sntp(const uint8_t server[4], uint32_t *unix_out, uint32_t *rtt_ms,
+             uint32_t timeout_ms);
+
 #endif

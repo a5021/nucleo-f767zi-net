@@ -837,6 +837,80 @@ int net_dns_a(const uint8_t server[4], const char *name, uint8_t out[4],
     return -1;
 }
 
+/* ---- SNTP ----------------------------------------------------------- */
+
+int net_sntp(const uint8_t server[4], uint32_t *unix_out, uint32_t *rtt_ms,
+             uint32_t timeout_ms)
+{
+    uint8_t q[48];
+    for (int i = 0; i < 48; i++)
+        q[i] = 0;
+    q[0] = 0x23;                    /* LI 0, VN 4, mode 3 (client) */
+
+    uint32_t t0 = g_ms;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (net_udp_send(server, 5301u, 123u, q, sizeof q) < 0)
+            return -1;
+
+        uint32_t deadline = g_ms + timeout_ms;
+        while ((int32_t)(deadline - g_ms) > 0) {
+            int len = eth_recv(rx_frame, FRAME_MAX);
+            if (len < (int)ETH_HDR) {
+                eth_link_task();
+                continue;
+            }
+            uint16_t type = rd16(rx_frame + 12);
+
+            if (type == 0x0806u) {
+                const uint8_t *a = rx_frame + ETH_HDR;
+                if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                    rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                    ip_eq(&a[24], my_ip)) {
+                    n_arp++;
+                    answer_arp(rx_frame);
+                }
+                continue;
+            }
+            if (type != 0x0800u)
+                continue;
+
+            const uint8_t *ip = rx_frame + ETH_HDR;
+            uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+            if (ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 8u)
+                continue;
+            if (!ip_eq(&ip[16], my_ip))
+                continue;
+
+            if (ip[9] == 1u && ip[ihl] == 8u) {
+                n_icmp++;
+                answer_icmp(rx_frame, (uint32_t)len);
+                continue;
+            }
+            if (ip[9] != 17u)
+                continue;
+
+            const uint8_t *u = ip + ihl;
+            if (rd16(u) != 123u || rd16(u + 2) != 5301u)
+                continue;
+
+            const uint8_t *m = u + 8u;
+            uint32_t ml = (uint32_t)len - ETH_HDR - ihl - 8u;
+            if (ml < 48u || (m[0] & 0x07u) != 4u)   /* mode 4 = server */
+                continue;
+
+            uint32_t secs = ((uint32_t)m[40] << 24) | ((uint32_t)m[41] << 16)
+                            | ((uint32_t)m[42] << 8) | m[43];
+            if (secs < 2208988800u)                 /* NTP epoch 1900 */
+                continue;
+            *unix_out = secs - 2208988800u;
+            if (rtt_ms)
+                *rtt_ms = g_ms - t0;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 void net_poll(void)
 {
     for (int budget = 0; budget < 8; budget++) {
