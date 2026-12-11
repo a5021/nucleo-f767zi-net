@@ -1102,6 +1102,10 @@ int cmd_linkstat(int argc, char **argv)
 
     uint32_t t0 = g_ms;
     while (g_ms - t0 < 3000u) {
+        /* BMSR link is latched-low: the first read clears the latch and
+           the second returns the current level. Reading once makes the
+           result alternate and reports a bogus 1 kHz toggle. */
+        (void)mdio_read(0, 1);
         int v = (mdio_read(0, 1) & 0x0004u) ? 1 : 0;
         for (volatile uint32_t d = 0; d < 300u; d++) {}
         if (v)
