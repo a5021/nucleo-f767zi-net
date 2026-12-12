@@ -810,6 +810,64 @@ int cmd_dhcp(int argc, char **argv)
     return 0;
 }
 
+int cmd_phyerr(int argc, char **argv)
+{
+    unsigned secs = (argc >= 2) ? decarg(argv[1]) : 5u;
+    if (secs < 1u || secs > 30u)
+        secs = 5u;
+
+    struct eth_mmc a, b;
+    eth_mmc_read(&a);
+    (void)mdio_read(0, 26);            /* clear the symbol-error counter */
+
+    unsigned up = 0, n = 0, edges = 0, bad = 0;
+    int prev = -1;
+    uint32_t t0 = g_ms;
+    while (g_ms - t0 < secs * 1000u) {
+        /* BMSR link is latched low: the first read clears the latch, the
+           second returns the live level. */
+        (void)mdio_read(0, 1);
+        uint16_t r = mdio_read(0, 1);
+        /* bit 3 (autoneg ability) is hard-wired to 1 in the LAN8742A; a
+           zero means the MDIO transfer itself failed, not the link. */
+        if (!(r & 0x0008u))
+            bad++;
+        int v = (r & 0x0004u) ? 1 : 0;
+        if (v)
+            up++;
+        if (prev >= 0 && v != prev)
+            edges++;
+        prev = v;
+        n++;
+        for (volatile uint32_t d = 0; d < 200u; d++) {}
+    }
+
+    eth_mmc_read(&b);
+    uint32_t rxo, rxd, txo, txe;
+    eth_stats(&rxo, &rxd, &txo, &txe);
+    uint16_t sym = mdio_read(0, 26);   /* symbol errors, cleared on read */
+    uint16_t bmsr = mdio_read(0, 1);
+    uint16_t spec = mdio_read(0, 31);
+    uint32_t p = n ? (up * 1000u) / n : 0;
+
+    uart_printf("phyerr %u s, %u samples, %u edges, %u bad mdio\r\n",
+                secs, n, edges, bad);
+    uart_printf("  link %u.%u%% up\r\n", p / 10u, p % 10u);
+    uart_printf("  mmc  rx crc %u, align %u, good unicast %u, tx good %u\r\n",
+                (unsigned)(b.rx_crc - a.rx_crc),
+                (unsigned)(b.rx_align - a.rx_align),
+                (unsigned)(b.rx_unicast - a.rx_unicast),
+                (unsigned)(b.tx_good - a.tx_good));
+    uart_printf("  abs  rx crc %u, align %u, good unicast %u, tx good %u\r\n",
+                (unsigned)b.rx_crc, (unsigned)b.rx_align,
+                (unsigned)b.rx_unicast, (unsigned)b.tx_good);
+    uart_printf("  ours rx %u (drop %u), tx %u (err %u)\r\n",
+                (unsigned)rxo, (unsigned)rxd, (unsigned)txo, (unsigned)txe);
+    uart_printf("  phy  sym err %u, bmsr %04x, spec %04x, dbgr %08x\r\n",
+                sym, bmsr, spec, (unsigned)eth_mac_debug());
+    return 0;
+}
+
 int cmd_ifconfig(int argc, char **argv)
 {
     if (argc >= 2) {

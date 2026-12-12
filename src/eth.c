@@ -420,6 +420,22 @@ void eth_stats(uint32_t *rx_ok, uint32_t *rx_drop, uint32_t *tx_ok, uint32_t *tx
     if (tx_err)  *tx_err = n_tx_err;
 }
 
+/* MMC counters (RM0410, MAC registers 0x0100..). The MAC counts all frames
+ * it sees, including the ones its own address filter later throws away, so
+ * rx_crc growing while rx_unicast stays flat means the wire is noisy. */
+void eth_mmc_read(struct eth_mmc *m)
+{
+    m->rx_crc     = MAC(0x0194u);   /* MMCRFCECR */
+    m->rx_align   = MAC(0x0198u);   /* MMCRFAECR */
+    m->rx_unicast = MAC(0x01C4u);   /* MMCRGUFCR */
+    m->tx_good    = MAC(0x0168u);   /* MMCTGFCR */
+}
+
+uint32_t eth_mac_debug(void)
+{
+    return MAC(0x0034u);            /* MACDBGR */
+}
+
 uint32_t eth_link_kicks(void)
 {
     return n_kick;

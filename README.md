@@ -52,6 +52,7 @@ Network commands:
 | `dns name [server] [port]` | resolve a name to an IPv4 address over UDP/53 |
 | `sntp [server]` | read the UTC time from an SNTP server (UDP/123) |
 | `dhcp` | DISCOVER/REQUEST a lease and apply address, mask, gateway, DNS |
+| `phyerr [secs]` | PHY/MAC error counters: link duty, MMC rx CRC/alignment, symbol errors |
 | `arp ip` | send one ARP request and wait for a reply |
 | `link [0\|1]` | stop or start the automatic PHY bring-up |
 | `linkstat` | PHY link duty cycle over 3 s |
