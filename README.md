@@ -53,6 +53,9 @@ Network commands:
 | `sntp [server]` | read the UTC time from an SNTP server (UDP/123) |
 | `dhcp` | DISCOVER/REQUEST a lease and apply address, mask, gateway, DNS |
 | `phyerr [secs]` | PHY/MAC error counters: link duty, MMC rx CRC/alignment, symbol errors |
+| `linkmon [secs]` | per-second link/energy duty, edges, up/down runs, reg 31 and BCR |
+| `loopback [mac\|phy\|off] [count]` | internal loopback, compare returned frames byte for byte |
+| `anprobe [secs]` | restart autoneg advertising 100M full only, log BMSR/LPA/reg 6 |
 | `arp ip` | send one ARP request and wait for a reply |
 | `link [0\|1]` | stop or start the automatic PHY bring-up |
 | `linkstat` | PHY link duty cycle over 3 s |

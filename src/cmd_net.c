@@ -813,30 +813,50 @@ int cmd_dhcp(int argc, char **argv)
 int cmd_phyerr(int argc, char **argv)
 {
     unsigned secs = (argc >= 2) ? decarg(argv[1]) : 5u;
-    if (secs < 1u || secs > 30u)
+    if (secs < 1u || secs > 120u)
         secs = 5u;
 
     struct eth_mmc a, b;
     eth_mmc_read(&a);
     (void)mdio_read(0, 26);            /* clear the symbol-error counter */
 
-    unsigned up = 0, n = 0, edges = 0, bad = 0;
+    unsigned up = 0, n = 0, edges = 0, bad = 0, en = 0;
+    unsigned up_runs = 0, dn_runs = 0;
+    uint32_t up_sum = 0, dn_sum = 0, up_max = 0, dn_max = 0;
     int prev = -1;
+    uint32_t run_start = g_ms;
     uint32_t t0 = g_ms;
     while (g_ms - t0 < secs * 1000u) {
         /* BMSR link is latched low: the first read clears the latch, the
            second returns the live level. */
         (void)mdio_read(0, 1);
         uint16_t r = mdio_read(0, 1);
+        uint16_t mode = mdio_read(0, 17);   /* MODE_CTRL, bit1 ENERGYON */
         /* bit 3 (autoneg ability) is hard-wired to 1 in the LAN8742A; a
            zero means the MDIO transfer itself failed, not the link. */
         if (!(r & 0x0008u))
             bad++;
+        if (mode & 0x0002u)
+            en++;
         int v = (r & 0x0004u) ? 1 : 0;
         if (v)
             up++;
-        if (prev >= 0 && v != prev)
+        if (prev >= 0 && v != prev) {
+            uint32_t run = g_ms - run_start;
+            if (v) {                    /* a down-run just ended */
+                dn_sum += run;
+                dn_runs++;
+                if (run > dn_max)
+                    dn_max = run;
+            } else {
+                up_sum += run;
+                up_runs++;
+                if (run > up_max)
+                    up_max = run;
+            }
+            run_start = g_ms;
             edges++;
+        }
         prev = v;
         n++;
         for (volatile uint32_t d = 0; d < 200u; d++) {}
@@ -849,10 +869,15 @@ int cmd_phyerr(int argc, char **argv)
     uint16_t bmsr = mdio_read(0, 1);
     uint16_t spec = mdio_read(0, 31);
     uint32_t p = n ? (up * 1000u) / n : 0;
+    uint32_t e = n ? (en * 1000u) / n : 0;
 
     uart_printf("phyerr %u s, %u samples, %u edges, %u bad mdio\r\n",
                 secs, n, edges, bad);
-    uart_printf("  link %u.%u%% up\r\n", p / 10u, p % 10u);
+    uart_printf("  link %u.%u%% up, energyon %u.%u%%\r\n",
+                p / 10u, p % 10u, e / 10u, e % 10u);
+    uart_printf("  runs up %u/%u ms, down %u/%u ms (avg/max)\r\n",
+                up_runs ? up_sum / up_runs : 0, up_max,
+                dn_runs ? dn_sum / dn_runs : 0, dn_max);
     uart_printf("  mmc  rx crc %u, align %u, good unicast %u, tx good %u\r\n",
                 (unsigned)(b.rx_crc - a.rx_crc),
                 (unsigned)(b.rx_align - a.rx_align),
@@ -865,6 +890,211 @@ int cmd_phyerr(int argc, char **argv)
                 (unsigned)rxo, (unsigned)rxd, (unsigned)txo, (unsigned)txe);
     uart_printf("  phy  sym err %u, bmsr %04x, spec %04x, dbgr %08x\r\n",
                 sym, bmsr, spec, (unsigned)eth_mac_debug());
+    return 0;
+}
+
+/* One line per second, plus the longest up and down runs. This is the
+ * timeline view: whether the link drops periodically, and whether the PHY
+ * is being reset behind our back (BCR would revert to an autoneg value). */
+int cmd_linkmon(int argc, char **argv)
+{
+    unsigned secs = (argc >= 2) ? decarg(argv[1]) : 10u;
+    if (secs < 2u || secs > 600u)
+        secs = 10u;
+
+    unsigned up = 0, n = 0, edges = 0, en = 0;
+    unsigned up_runs = 0, dn_runs = 0;
+    uint32_t up_sum = 0, dn_sum = 0, up_max = 0, dn_max = 0;
+    int prev = -1;
+    uint32_t t0 = g_ms, run_start = t0;
+    (void)mdio_read(0, 26);            /* clear the symbol-error counter */
+
+    uart_printf("linkmon %u s\r\n", secs);
+    uart_puts("  t  link%  ener%  edges  sym  run   reg31 bcr\r\n");
+
+    for (unsigned s = 0; s < secs; s++) {
+        uint32_t deadline = t0 + (s + 1u) * 1000u;
+        unsigned s_up = 0, s_n = 0, s_edge = 0, s_en = 0, s_max = 0;
+        uint32_t s_run = 0, s_run_start = run_start;
+
+        while ((int32_t)(deadline - g_ms) > 0) {
+            (void)mdio_read(0, 1);
+            uint16_t r = mdio_read(0, 1);
+            uint16_t mode = mdio_read(0, 17);
+            int v = (r & 0x0004u) ? 1 : 0;
+
+            if (mode & 0x0002u) {
+                en++;
+                s_en++;
+            }
+            if (v) {
+                up++;
+                s_up++;
+            }
+            if (prev >= 0 && v != prev) {
+                uint32_t run = g_ms - run_start;
+                if (v) {
+                    dn_sum += run;
+                    dn_runs++;
+                    if (run > dn_max)
+                        dn_max = run;
+                } else {
+                    up_sum += run;
+                    up_runs++;
+                    if (run > up_max)
+                        up_max = run;
+                }
+                s_edge++;
+                run_start = g_ms;
+                edges++;
+            }
+            s_run = g_ms - s_run_start;
+            if (s_run > s_max)
+                s_max = s_run;
+            prev = v;
+            n++;
+            s_n++;
+            for (volatile uint32_t d = 0; d < 200u; d++) {}
+        }
+
+        uint16_t sym = mdio_read(0, 26);
+        uint16_t r31 = mdio_read(0, 31);
+        uint16_t bcr = mdio_read(0, 0);
+        uint32_t pl = s_n ? (s_up * 1000u) / s_n : 0;
+        uint32_t pe = s_n ? (s_en * 1000u) / s_n : 0;
+        uart_printf(" %3u  %2u.%u  %2u.%u  %5u  %3u  %4u  %04x  %04x\r\n",
+                    s + 1u, pl / 10u, pl % 10u, pe / 10u, pe % 10u,
+                    s_edge, sym, s_max, r31, bcr);
+    }
+
+    uart_printf("link %u.%u%%, energyon %u.%u%%, %u edges, %u samples\r\n",
+                n ? (up * 1000u) / n / 10u : 0, n ? (up * 1000u) / n % 10u : 0,
+                n ? (en * 1000u) / n / 10u : 0, n ? (en * 1000u) / n % 10u : 0,
+                edges, n);
+    uart_printf("runs up %u/%u ms, down %u/%u ms (avg/max)\r\n",
+                up_runs ? up_sum / up_runs : 0, up_max,
+                dn_runs ? dn_sum / dn_runs : 0, dn_max);
+    return 0;
+}
+
+/* Internal loopback: mac loops TX back inside the MAC, phy loops it inside
+ * the PHY (BMCR bit 14) and never touches the wire. Both send the same
+ * pattern and compare what comes back, so a clean mac run and a dirty phy
+ * run pin the fault on the PHY instead of the DMA or the address filter. */
+int cmd_loopback(int argc, char **argv)
+{
+    const char *mode = (argc >= 2) ? argv[1] : "mac";
+    unsigned count = (argc >= 3) ? decarg(argv[2]) : 10u;
+    static uint8_t tx[128];
+    static uint8_t rx[1600];
+    int is_phy = (mode[0] == 'p');
+    int is_off = (mode[0] == 'o');
+    uint32_t cfg = REG32(MAC_BASE);
+
+    if (count == 0u || count > 200u)
+        count = 10u;
+
+    if (is_off) {
+        REG32(MAC_BASE) = (cfg & ~MAC_CONFIG_LM) | (1u << 3) | (1u << 2);
+        mdio_write(0, 0, 0x2100);
+        uart_puts("loopback off\r\n");
+        return 0;
+    }
+
+    struct eth_mmc a, b;
+    eth_mmc_read(&a);
+
+    if (is_phy) {
+        REG32(MAC_BASE) = (cfg & ~MAC_CONFIG_LM) | (1u << 3) | (1u << 2) |
+                          (1u << 14) | (1u << 11);   /* 100M full */
+        mdio_write(0, 0, 0x6100);   /* loopback, 100M full, autoneg off */
+    } else {
+        REG32(MAC_BASE) = (cfg & ~MAC_CONFIG_LM) | MAC_CONFIG_LM |
+                          (1u << 3) | (1u << 2);
+    }
+    for (uint32_t t = g_ms; g_ms - t < 100u;)
+        ;
+
+    uint8_t *m = (uint8_t *)tx;
+    const uint8_t *mm = net_mac();
+    for (int i = 0; i < 6; i++)
+        m[i] = 0xFF;
+    for (int i = 0; i < 6; i++)
+        m[6 + i] = mm[i];
+    m[12] = 0x88;
+    m[13] = 0xB5;
+
+    unsigned sent = 0, got = 0, match = 0;
+    for (unsigned k = 0; k < count; k++) {
+        for (unsigned i = 0; i < 60u; i++)
+            m[14u + i] = (uint8_t)(k * 7u + i);
+        if (eth_send(tx, 74u) == 0)
+            sent++;
+
+        uint32_t t = g_ms;
+        while (g_ms - t < 50u) {
+            int len = eth_recv(rx, sizeof rx);
+            if (len < 0)
+                continue;
+            if (len >= 74 && rx[12] == 0x88 && rx[13] == 0xB5) {
+                got++;
+                unsigned ok = 1;
+                for (unsigned i = 0; i < 60u; i++)
+                    if (rx[14u + i] != (uint8_t)(k * 7u + i))
+                        ok = 0;
+                if (ok)
+                    match++;
+                break;
+            }
+        }
+    }
+
+    eth_mmc_read(&b);
+    REG32(MAC_BASE) = cfg | (1u << 3) | (1u << 2);
+    if (is_phy)
+        mdio_write(0, 0, 0x2100);
+
+    uart_printf("loopback %s: sent %u, got %u, match %u, crc %u, align %u\r\n",
+                is_phy ? "phy" : "mac", sent, got, match,
+                (unsigned)(b.rx_crc - a.rx_crc),
+                (unsigned)(b.rx_align - a.rx_align));
+    return match == sent ? 0 : 1;
+}
+
+/* Restart autoneg advertising only 100BASE-TX full duplex and watch what
+ * the partner answers. If AUTONEG_EXP page-received never sets, the FLP
+ * receiver is dead and no autoneg is possible, which makes forced mode the
+ * only choice (and the partner falls back to parallel detection). */
+int cmd_anprobe(int argc, char **argv)
+{
+    unsigned secs = (argc >= 2) ? decarg(argv[1]) : 10u;
+    if (secs < 2u || secs > 60u)
+        secs = 10u;
+
+    eth_link_auto = 0;
+    mdio_write(0, 4, 0x0100);          /* advertise 100M full duplex only */
+    mdio_write(0, 0, 0x3300);          /* autoneg on + restart */
+
+    uart_puts("anprobe: advertising 100M full only\r\n");
+    uart_puts("  t bmcr   bmsr   lpa    exp    link an cplt\r\n");
+    for (unsigned s = 0; s < secs; s++) {
+        uint16_t bmcr = mdio_read(0, 0);
+        uint16_t bmsr = mdio_read(0, 1);
+        uint16_t lpa = mdio_read(0, 5);
+        uint16_t exp = mdio_read(0, 6);
+        uart_printf(" %2u %04x  %04x  %04x  %04x  %u    %u\r\n",
+                    s + 1u, bmcr, bmsr, lpa, exp,
+                    (bmsr & 0x0004u) ? 1u : 0u, (bmsr & 0x0020u) ? 1u : 0u);
+        uint32_t t = g_ms;
+        while (g_ms - t < 1000u)
+            ;
+    }
+
+    /* back to the mode this board actually works in */
+    mdio_write(0, 4, 0x01E1);
+    mdio_write(0, 0, 0x2100);
+    REG32(MAC_BASE) = (1u << 3) | (1u << 2) | (1u << 14) | (1u << 11);
+    uart_puts("anprobe: restored 100M full forced\r\n");
     return 0;
 }
 
@@ -1263,8 +1493,9 @@ int cmd_linkstat(int argc, char **argv)
         prev = v;
         n++;
     }
-    uart_printf("link up %u/%u (%.1f%%), %u transitions in 3 s\r\n",
-                up, n, n ? (100.0f * (float)up / (float)n) : 0.0f, edges);
+    uart_printf("link up %u/%u (%u.%u%%), %u transitions in 3 s\r\n",
+                up, n, n ? (up * 1000u) / n / 10u : 0,
+                n ? (up * 1000u) / n % 10u : 0, edges);
     return 0;
 }
 int cmd_rxrate(int argc, char **argv)
