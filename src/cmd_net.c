@@ -99,9 +99,11 @@ int cmd_tdr(int argc, char **argv)
     uint16_t ssi = mdio_read(0, 27);
 
     /* Errata Module 1: functional revision A reports "open" for a
-       properly terminated cable. These vendor writes restore the Match
-       condition. Fixed in revision B, harmless there. */
-    mdio_write(0, 24, 0x9B9D);
+       properly terminated cable. These MMD writes restore the Match
+       condition. Fixed in revision B, harmless there. Do NOT write the
+       TDR pattern register (24) here: on this part that write wedges the
+       MDIO interface until the PHY is reset, every register then reads
+       0xffff. */
     mmd_write(30, 0x0B, 0x0249);
     mmd_write(30, 0x0C, 0x0132);
 
@@ -123,12 +125,19 @@ int cmd_tdr(int argc, char **argv)
             if (v & 0x0100u)             /* TDR Channel Status */
                 break;
             if (g_ms - t0 > 2000u) {
-                uart_printf("  %s: no TDR response\r\n", pn[pair]);
+                /* This part never sets channel status: register 25 does not
+                   implement the TDR controls, so a cable length cannot be
+                   measured here. Try the other pair once, then stop. */
+                uart_printf("  %s: no TDR result, the PHY never sets channel "
+                            "status (reg 25 reads %04x)\r\n", pn[pair], v);
                 break;
             }
         }
-        if (!(v & 0x0100u))
-            continue;
+        if (!(v & 0x0100u)) {
+            if (!pair)
+                continue;
+            break;
+        }
 
         unsigned kind = (v >> 9) & 3u;
         unsigned code = v & 0xFFu;
@@ -833,8 +842,9 @@ int cmd_phyerr(int argc, char **argv)
         uint16_t r = mdio_read(0, 1);
         uint16_t mode = mdio_read(0, 17);   /* MODE_CTRL, bit1 ENERGYON */
         /* bit 3 (autoneg ability) is hard-wired to 1 in the LAN8742A; a
-           zero means the MDIO transfer itself failed, not the link. */
-        if (!(r & 0x0008u))
+           zero means the MDIO transfer itself failed, not the link. 0xffff
+           is the idle level of a bus nobody drives, so it is not a read. */
+        if (!(r & 0x0008u) || r == 0xFFFFu)
             bad++;
         if (mode & 0x0002u)
             en++;
@@ -1529,6 +1539,14 @@ int cmd_mdioscan(int argc, char **argv)
     uint16_t id1 = mdio_read(0, 2), id2 = mdio_read(0, 3);
     uint16_t bmcr = mdio_read(0, 0);
     unsigned bad1 = 0, bad2 = 0, bad0 = 0, up = 0;
+
+    /* 0xffff is the idle level of the bus, not a register value: the old
+       version compared reads against each other, so a dead bus (always
+       0xffff) looked perfect. */
+    if (id1 == 0xFFFFu) {
+        uart_puts("mdio dead: every register reads 0xffff, no PHY answers\r\n");
+        return 1;
+    }
 
     for (unsigned i = 0; i < n; i++) {
         if (mdio_read(0, 2) != id1) bad1++;
