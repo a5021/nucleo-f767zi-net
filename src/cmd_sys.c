@@ -128,6 +128,7 @@ const cmd_t cmd_table[] = {
     {"wol", "wol aa:bb:cc:dd:ee:ff [ip] [port] [count]", "send a Wake-on-LAN magic packet", cmd_wol},
     {"dns", "dns <name> [server] [port]", "resolve a name to an IPv4 address over UDP/53", cmd_dns},
     {"sntp", "sntp [server]", "read the UTC time from an SNTP server (UDP/123)", cmd_sntp},
+    {"dhcp", "dhcp", "get an address by DHCP and apply it", cmd_dhcp},
     {"ifconfig", "ifconfig [ip]", "show or set the IPv4 address", cmd_ifconfig},
     {"ethtest", "ethtest [n]", "PHY/MAC loopback self-test, n tries each (default 8)", cmd_ethtest},
     {"rxpin", "rxpin", "count edges on the RMII receive pins", cmd_rxpin},

@@ -53,4 +53,24 @@ int net_dns_a(const uint8_t server[4], const char *name, uint8_t out[4],
 int net_sntp(const uint8_t server[4], uint32_t *unix_out, uint32_t *rtt_ms,
              uint32_t timeout_ms);
 
+const uint8_t *net_mask(void);
+const uint8_t *net_gateway(void);
+const uint8_t *net_dns(void);
+void net_set_mask(const uint8_t m[4]);
+void net_set_gateway(const uint8_t gw[4]);
+void net_set_dns(const uint8_t dns[4]);
+
+/* A lease obtained over DHCP (UDP 68 -> 67). */
+struct net_dhcp_lease {
+    uint8_t ip[4];
+    uint8_t mask[4];
+    uint8_t gw[4];
+    uint8_t dns[4];
+    uint32_t seconds;
+};
+
+/* Run DISCOVER/REQUEST. 0 = ok and lease filled, -1 = no offer,
+ * -2 = server NAK, -3 = offer but no ACK. Does not apply the lease. */
+int net_dhcp(struct net_dhcp_lease *lease, uint32_t timeout_ms);
+
 #endif

@@ -12,12 +12,20 @@
 #define FRAME_MAX 1536u
 
 static uint8_t my_ip[4] = { 192, 168, 1, 50 };
+static uint8_t my_mask[4] = { 255, 255, 255, 0 };
+static uint8_t my_gw[4] = { 0, 0, 0, 0 };
+static uint8_t my_dns[4] = { 0, 0, 0, 0 };
 static uint8_t my_mac[6];
 static uint8_t rx_frame[FRAME_MAX];
 static uint8_t tx_frame[FRAME_MAX];
 static uint32_t n_arp, n_icmp, n_other;
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
+static uint32_t rd32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | p[3];
+}
 static void wr16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
 static void wr32(uint8_t *p, uint32_t v)
 {
@@ -59,6 +67,27 @@ void net_set_ip(const uint8_t ip[4])
 
 const uint8_t *net_ip(void) { return my_ip; }
 const uint8_t *net_mac(void) { return my_mac; }
+const uint8_t *net_mask(void) { return my_mask; }
+const uint8_t *net_gateway(void) { return my_gw; }
+const uint8_t *net_dns(void) { return my_dns; }
+
+void net_set_mask(const uint8_t m[4])
+{
+    for (int i = 0; i < 4; i++)
+        my_mask[i] = m[i];
+}
+
+void net_set_gateway(const uint8_t gw[4])
+{
+    for (int i = 0; i < 4; i++)
+        my_gw[i] = gw[i];
+}
+
+void net_set_dns(const uint8_t dns[4])
+{
+    for (int i = 0; i < 4; i++)
+        my_dns[i] = dns[i];
+}
 
 uint32_t net_counters(uint32_t *arp, uint32_t *icmp, uint32_t *other)
 {
@@ -410,12 +439,21 @@ int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms,
 
 /* ---- UDP throughput test ------------------------------------------- */
 
-/* Route a destination through the gateway guess: the first host of our
-   subnet whenever the peer is not on the same /24. No real routing table. */
+/* Route a destination via the gateway when it is not on our subnet. The
+   gateway comes from DHCP if a lease was taken, else the first host of the
+   subnet is assumed. */
 static void next_hop(const uint8_t dst[4], uint8_t hop[4])
 {
-    if (dst[0] == my_ip[0] && dst[1] == my_ip[1] && dst[2] == my_ip[2]) {
+    int local = 1;
+    for (int i = 0; i < 4; i++)
+        if ((dst[i] & my_mask[i]) != (my_ip[i] & my_mask[i]))
+            local = 0;
+    if (local) {
         ip_cpy(hop, dst);
+        return;
+    }
+    if (my_gw[0] | my_gw[1] | my_gw[2] | my_gw[3]) {
+        ip_cpy(hop, my_gw);
         return;
     }
     hop[0] = my_ip[0];
@@ -424,20 +462,20 @@ static void next_hop(const uint8_t dst[4], uint8_t hop[4])
     hop[3] = 1;
 }
 
-int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
-                 const void *payload, uint32_t len)
+/* Build one IPv4/UDP frame in tx_frame. src may be 0.0.0.0 (DHCP). */
+static int udp_frame(const uint8_t dmac[6], const uint8_t src[4],
+                     const uint8_t dst[4], uint16_t sport, uint16_t dport,
+                     const void *payload, uint32_t len)
 {
     static uint16_t ip_id;
-    uint8_t hop[4];
 
-    next_hop(ip, hop);
-    if (len > 1472u || peer_ready(hop, 1000u) != 0)
+    if (len > 1472u)
         return -1;
 
     uint32_t iplen = 20u + 8u + len;
     uint8_t *f = tx_frame;
     for (int i = 0; i < 6; i++) {
-        f[i] = peer_mac[i];
+        f[i] = dmac[i];
         f[6 + i] = my_mac[i];
     }
     wr16(f + 12, 0x0800);
@@ -452,8 +490,8 @@ int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
     h[9] = 17;                    /* UDP */
     h[10] = 0;
     h[11] = 0;
-    ip_cpy(&h[12], my_ip);
-    ip_cpy(&h[16], ip);
+    ip_cpy(&h[12], src);
+    ip_cpy(&h[16], dst);
     wr16(h + 10, fold(sum16(h, 20u, 0)));
 
     uint8_t *u = h + 20u;
@@ -474,6 +512,17 @@ int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
     wr16(u + 6, ck);
 
     return eth_send(f, ETH_HDR + iplen);
+}
+
+int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
+                 const void *payload, uint32_t len)
+{
+    uint8_t hop[4];
+
+    next_hop(ip, hop);
+    if (peer_ready(hop, 1000u) != 0)
+        return -1;
+    return udp_frame(peer_mac, my_ip, ip, sport, dport, payload, len);
 }
 
 uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
@@ -909,6 +958,186 @@ int net_sntp(const uint8_t server[4], uint32_t *unix_out, uint32_t *rtt_ms,
         }
     }
     return -1;
+}
+
+/* ---- DHCP client ---------------------------------------------------- */
+
+static uint8_t dhcp_payload(uint8_t *m, uint8_t type, const uint8_t req_ip[4],
+                            const uint8_t srv[4], uint32_t xid)
+{
+    for (int i = 0; i < 240; i++)
+        m[i] = 0;
+    m[0] = 1;                       /* BOOTREQUEST */
+    m[1] = 1;                       /* Ethernet */
+    m[2] = 6;                       /* MAC length */
+    wr32(m + 4, xid);
+    wr16(m + 10, 0x8000u);          /* broadcast reply requested */
+    for (int i = 0; i < 6; i++)
+        m[28 + i] = my_mac[i];
+    m[236] = 0x63;                  /* magic cookie */
+    m[237] = 0x82;
+    m[238] = 0x53;
+    m[239] = 0x63;
+
+    uint32_t n = 240;
+    m[n++] = 53;                    /* message type */
+    m[n++] = 1;
+    m[n++] = type;
+    if (type == 3u && req_ip) {
+        m[n++] = 50;                /* requested address */
+        m[n++] = 4;
+        for (int i = 0; i < 4; i++)
+            m[n++] = req_ip[i];
+        if (srv) {
+            m[n++] = 54;            /* server identifier */
+            m[n++] = 4;
+            for (int i = 0; i < 4; i++)
+                m[n++] = srv[i];
+        }
+    }
+    if (type == 1u) {
+        m[n++] = 55;                /* parameter list */
+        m[n++] = 3;
+        m[n++] = 1;
+        m[n++] = 3;
+        m[n++] = 6;
+    }
+    m[n++] = 255;
+    return (uint8_t)n;
+}
+
+/* Find option code in the option area; returns length and sets *val. */
+static unsigned dhcp_opt(const uint8_t *m, uint32_t ml, unsigned code,
+                         const uint8_t **val)
+{
+    uint32_t i = 240;
+    while (i + 1u < ml) {
+        unsigned c = m[i], l = m[i + 1u];
+        if (c == 0u) { i++; continue; }
+        if (c == 255u)
+            break;
+        if (i + 2u + l > ml)
+            break;
+        if (c == code) {
+            *val = m + i + 2u;
+            return l;
+        }
+        i += 2u + l;
+    }
+    return 0;
+}
+
+int net_dhcp(struct net_dhcp_lease *L, uint32_t timeout_ms)
+{
+    static uint8_t p[600];
+    static const uint8_t bcast_mac[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    static const uint8_t any[4] = { 0, 0, 0, 0 };
+    static const uint8_t bcast_ip[4] = { 255, 255, 255, 255 };
+    uint32_t xid = 0x3C000000u | (g_ms & 0xFFFFu);
+
+    for (int i = 0; i < 4; i++) {
+        L->ip[i] = 0;
+        L->mask[i] = (i == 0 || i == 1 || i == 2) ? 255u : 0u;
+        L->gw[i] = 0;
+        L->dns[i] = 0;
+    }
+    L->seconds = 0;
+
+    uint8_t srv[4] = { 0, 0, 0, 0 };
+    int have_offer = 0;
+    uint32_t t0 = g_ms;
+
+    while (g_ms - t0 < timeout_ms) {
+        uint8_t type = have_offer ? 3u : 1u;
+        uint32_t n = dhcp_payload(p, type, have_offer ? L->ip : 0,
+                                  have_offer ? srv : 0, xid);
+        uint8_t bcast2[4];
+        for (int i = 0; i < 4; i++)
+            bcast2[i] = (uint8_t)((my_ip[i] & my_mask[i]) | ~my_mask[i]);
+
+        if (udp_frame(bcast_mac, any, bcast_ip, 68u, 67u, p, n) < 0)
+            return -1;
+        /* Some servers (the router on this bench does) answer only to the
+           subnet-directed broadcast, not to 255.255.255.255. */
+        if (!(bcast2[0] == 255u && bcast2[1] == 255u && bcast2[2] == 255u &&
+              bcast2[3] == 255u) && bcast2[0] != 0u)
+            udp_frame(bcast_mac, any, bcast2, 68u, 67u, p, n);
+
+        /* Short windows: the link on this board is up in bursts, so keep
+           retrying instead of waiting a full second per attempt. */
+        uint32_t deadline = g_ms + 300u;
+        while ((int32_t)(deadline - g_ms) > 0) {
+            int len = eth_recv(rx_frame, FRAME_MAX);
+            if (len < (int)ETH_HDR) {
+                eth_link_task();
+                continue;
+            }
+            uint16_t et = rd16(rx_frame + 12);
+            if (et == 0x0806u) {
+                const uint8_t *a = rx_frame + ETH_HDR;
+                if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                    rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                    (ip_eq(&a[24], my_ip) ||
+                     (have_offer && ip_eq(&a[24], L->ip)))) {
+                    /* also answer for the offered address: the server may
+                       unicast the ACK and ARP for it first */
+                    n_arp++;
+                    answer_arp(rx_frame);
+                }
+                continue;
+            }
+            if (et != 0x0800u)
+                continue;
+
+            const uint8_t *ip = rx_frame + ETH_HDR;
+            uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+            if (ihl < 20u || ip[9] != 17u ||
+                (uint32_t)len < ETH_HDR + ihl + 8u)
+                continue;
+            const uint8_t *u = ip + ihl;
+            if (rd16(u) != 67u || rd16(u + 2) != 68u)
+                continue;
+
+            const uint8_t *m = u + 8u;
+            uint32_t ml = (uint32_t)len - ETH_HDR - ihl - 8u;
+            if (ml < 240u || m[0] != 2u || rd32(m + 4) != xid)
+                continue;
+
+            const uint8_t *v = 0;
+            if (dhcp_opt(m, ml, 53, &v) != 1u)
+                continue;
+            uint8_t mt = v[0];
+
+            if (!have_offer && mt == 2u) {             /* OFFER */
+                for (int i = 0; i < 4; i++)
+                    L->ip[i] = m[16 + i];
+                if (dhcp_opt(m, ml, 54, &v) == 4u)
+                    for (int i = 0; i < 4; i++)
+                        srv[i] = v[i];
+                have_offer = 1;
+                break;
+            }
+            if (have_offer && mt == 5u) {              /* ACK */
+                for (int i = 0; i < 4; i++)
+                    L->ip[i] = m[16 + i];
+                if (dhcp_opt(m, ml, 1, &v) == 4u)
+                    for (int i = 0; i < 4; i++)
+                        L->mask[i] = v[i];
+                if (dhcp_opt(m, ml, 3, &v) >= 4u)
+                    for (int i = 0; i < 4; i++)
+                        L->gw[i] = v[i];
+                if (dhcp_opt(m, ml, 6, &v) >= 4u)
+                    for (int i = 0; i < 4; i++)
+                        L->dns[i] = v[i];
+                if (dhcp_opt(m, ml, 51, &v) == 4u)
+                    L->seconds = rd32(v);
+                return 0;
+            }
+            if (have_offer && mt == 6u)                /* NAK */
+                return -2;
+        }
+    }
+    return have_offer ? -3 : -1;
 }
 
 void net_poll(void)

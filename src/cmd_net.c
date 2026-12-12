@@ -777,6 +777,39 @@ int cmd_sntp(int argc, char **argv)
     return 0;
 }
 
+int cmd_dhcp(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)   /* MAC off after reset */
+        eth_link_task();
+
+    struct net_dhcp_lease L;
+    uart_puts("dhcp: discovering\r\n");
+    int rc = net_dhcp(&L, 8000u);
+    if (rc != 0) {
+        static const char *why[] = { "", "no offer", "server NAK",
+                                     "no ACK" };
+        uart_printf("dhcp: failed (%s)\r\n",
+                    (rc >= -3 && rc <= -1) ? why[-rc] : "error");
+        return 1;
+    }
+
+    net_set_ip(L.ip);
+    net_set_mask(L.mask);
+    net_set_gateway(L.gw);
+    net_set_dns(L.dns[0] | L.dns[1] | L.dns[2] | L.dns[3] ? L.dns : L.gw);
+    uart_printf("dhcp: %u.%u.%u.%u/%u.%u.%u.%u, gw %u.%u.%u.%u\r\n",
+                L.ip[0], L.ip[1], L.ip[2], L.ip[3],
+                L.mask[0], L.mask[1], L.mask[2], L.mask[3],
+                L.gw[0], L.gw[1], L.gw[2], L.gw[3]);
+    uart_printf("      dns %u.%u.%u.%u, lease %u s\r\n",
+                L.dns[0], L.dns[1], L.dns[2], L.dns[3], (unsigned)L.seconds);
+    return 0;
+}
+
 int cmd_ifconfig(int argc, char **argv)
 {
     if (argc >= 2) {

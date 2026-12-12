@@ -51,6 +51,7 @@ Network commands:
 | `wol mac [ip] [port] [count]` | send a Wake-on-LAN magic packet (UDP, default 255.255.255.255:9) |
 | `dns name [server] [port]` | resolve a name to an IPv4 address over UDP/53 |
 | `sntp [server]` | read the UTC time from an SNTP server (UDP/123) |
+| `dhcp` | DISCOVER/REQUEST a lease and apply address, mask, gateway, DNS |
 | `arp ip` | send one ARP request and wait for a reply |
 | `link [0\|1]` | stop or start the automatic PHY bring-up |
 | `linkstat` | PHY link duty cycle over 3 s |
