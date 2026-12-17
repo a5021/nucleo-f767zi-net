@@ -819,6 +819,117 @@ int cmd_dhcp(int argc, char **argv)
     return 0;
 }
 
+/* TFTP download sink: print the file as text ('.' for anything not
+ * printable) and keep an FNV-1a hash so the transfer can be checked
+ * against the file on the server without a second look. */
+struct tftp_sink {
+    uint32_t bytes;
+    uint32_t hash;
+};
+
+static void tftp_print(const uint8_t *data, uint32_t len, void *ctx)
+{
+    struct tftp_sink *s = (struct tftp_sink *)ctx;
+    for (uint32_t i = 0; i < len; i++) {
+        uint8_t c = data[i];
+        uart_putc((c == '\n' || c == '\r' || c == '\t' ||
+                   (c >= 32u && c < 127u)) ? (char)c : '.');
+        s->hash ^= c;
+        s->hash *= 16777619u;
+        s->bytes++;
+    }
+}
+
+static int tftp_report(int rc, uint16_t err_code, const char *err_msg,
+                       const uint8_t server[4])
+{
+    if (rc == -2)
+        uart_printf("tftp: server error %u: %s\r\n", err_code, err_msg);
+    else if (rc == -1)
+        uart_printf("tftp: no answer from %u.%u.%u.%u\r\n",
+                    server[0], server[1], server[2], server[3]);
+    else if (rc == -3)
+        uart_puts("tftp: filename too long\r\n");
+    return rc == 0 ? 0 : 1;
+}
+
+int cmd_tftp(int argc, char **argv)
+{
+    static const char *usage =
+        "usage: tftp get <server ip> <file> [port]\r\n"
+        "       tftp put <server ip> <file> <text...>\r\n"
+        "       get prints the file ('.' for non-printable bytes)\r\n";
+    uint8_t server[4];
+
+    if (argc < 4 || parse_ip(argv[2], server) != 0) {
+        uart_puts(usage);
+        return 1;
+    }
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)   /* MAC off after reset */
+        eth_link_task();
+
+    char err_msg[64];
+    uint16_t err_code = 0;
+    uint32_t bytes = 0;
+
+    if (argv[1][0] == 'g') {
+        unsigned port = (argc >= 5) ? decarg(argv[4]) : 69u;
+        if (port == 0 || port > 65535u)
+            port = 69u;
+
+        uart_printf("tftp: get %s from %u.%u.%u.%u:%u\r\n", argv[3],
+                    server[0], server[1], server[2], server[3], port);
+        struct tftp_sink s = { 0, 2166136261u };
+        int rc = net_tftp_get(server, argv[3], (uint16_t)port, tftp_print, &s,
+                              &bytes, &err_code, err_msg, sizeof err_msg);
+        if (rc != 0)
+            return tftp_report(rc, err_code, err_msg, server);
+        uart_printf("\r\ntftp: %u bytes, fnv1a %08x, %u ms\r\n",
+                    (unsigned)s.bytes, (unsigned)s.hash,
+                    (unsigned)(g_ms - t0));
+        return 0;
+    }
+
+    if (argv[1][0] == 'p') {
+        static char text[512];
+        uint32_t n = 0;
+        for (int a = 4; a < argc; a++) {
+            const char *w = argv[a];
+            uint32_t wl = 0;
+            while (w[wl])
+                wl++;
+            if (n + wl + 1u >= sizeof text) {
+                uart_puts("tftp: text too long (512 bytes max)\r\n");
+                return 1;
+            }
+            if (a > 4)
+                text[n++] = ' ';
+            for (uint32_t i = 0; i < wl; i++)
+                text[n++] = w[i];
+        }
+        if (n == 0) {
+            uart_puts(usage);
+            return 1;
+        }
+
+        uart_printf("tftp: put %s (%u bytes) to %u.%u.%u.%u\r\n", argv[3],
+                    (unsigned)n, server[0], server[1], server[2], server[3]);
+        int rc = net_tftp_put(server, argv[3], 69u,
+                              (const uint8_t *)text, n, &bytes,
+                              &err_code, err_msg, sizeof err_msg);
+        if (rc != 0)
+            return tftp_report(rc, err_code, err_msg, server);
+        uart_printf("tftp: sent %u bytes, %u ms\r\n",
+                    (unsigned)bytes, (unsigned)(g_ms - t0));
+        return 0;
+    }
+
+    uart_puts(usage);
+    return 1;
+}
+
 int cmd_phyerr(int argc, char **argv)
 {
     unsigned secs = (argc >= 2) ? decarg(argv[1]) : 5u;

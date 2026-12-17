@@ -54,6 +54,9 @@ host-test:
 	cc -O1 -g -std=c11 -Wall -Wextra -Isrc \
 	  host_tests/lineedit_test.c src/lineedit.c src/history.c -o $(BUILD)/lineedit_test
 	$(BUILD)/lineedit_test
+	cc -O1 -g -std=c11 -Wall -Wextra -Isrc \
+	  host_tests/tftp_test.c src/net.c -o $(BUILD)/tftp_test
+	$(BUILD)/tftp_test
 
 clean:
 	rm -rf $(BUILD)

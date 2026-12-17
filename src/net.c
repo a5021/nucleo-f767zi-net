@@ -1140,6 +1140,312 @@ int net_dhcp(struct net_dhcp_lease *L, uint32_t timeout_ms)
     return have_offer ? -3 : -1;
 }
 
+/* ---- TFTP client ---------------------------------------------------- */
+
+#define TFTP_LOCAL_PORT 5302u
+#define TFTP_BLOCK      512u
+#define TFTP_TIMEOUT_MS 2000u
+#define TFTP_RETRIES    5u
+
+/* Wait until deadline for a UDP datagram addressed to local_port, sent by
+ * server. from_port 0 accepts any source port (the server's transfer id is
+ * only known after its first reply); otherwise the source port must match.
+ * On success *payload points into rx_frame; it stays valid until the next
+ * eth_recv, and sending does not disturb it (separate tx buffer). */
+static int tftp_recv(const uint8_t server[4], uint16_t local_port,
+                     uint16_t from_port, uint32_t deadline,
+                     const uint8_t **payload, uint32_t *plen,
+                     uint16_t *sport_out)
+{
+    while ((int32_t)(deadline - g_ms) > 0) {
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len < (int)ETH_HDR) {
+            eth_link_task();
+            continue;
+        }
+        uint16_t type = rd16(rx_frame + 12);
+
+        if (type == 0x0806u) {
+            const uint8_t *a = rx_frame + ETH_HDR;
+            if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                ip_eq(&a[24], my_ip)) {
+                n_arp++;
+                answer_arp(rx_frame);
+            }
+            continue;
+        }
+        if (type != 0x0800u)
+            continue;
+
+        const uint8_t *ip = rx_frame + ETH_HDR;
+        uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+        if (ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 8u)
+            continue;
+        if (!ip_eq(&ip[16], my_ip) || !ip_eq(&ip[12], server))
+            continue;
+
+        if (ip[9] == 1u && ip[ihl] == 8u) {
+            n_icmp++;
+            answer_icmp(rx_frame, (uint32_t)len);
+            continue;
+        }
+        if (ip[9] != 17u)
+            continue;
+
+        const uint8_t *u = ip + ihl;
+        if (rd16(u + 2) != local_port)
+            continue;
+        if (from_port && rd16(u) != from_port)
+            continue;
+
+        *payload = u + 8u;
+        *plen = (uint32_t)len - ETH_HDR - ihl - 8u;
+        *sport_out = rd16(u);
+        return 0;
+    }
+    return -1;
+}
+
+/* Parse an ERROR packet into err_code/err_msg (either may be 0). */
+static int tftp_server_error(const uint8_t *p, uint32_t plen,
+                             uint16_t *err_code, char *err_msg, uint32_t err_cap)
+{
+    if (plen >= 4u) {
+        if (err_code)
+            *err_code = rd16(p + 2);
+        if (err_msg && err_cap) {
+            uint32_t i = 0;
+            while (4u + i < plen && p[4 + i] && i + 1u < err_cap) {
+                err_msg[i] = (char)p[4 + i];
+                i++;
+            }
+            err_msg[i] = 0;
+        }
+    }
+    return -2;
+}
+
+/* RRQ (opcode 1) or WRQ (opcode 2) packet: opcode, filename\0, "octet"\0.
+ * Returns the packet length, or 0 when it does not fit in cap. */
+static uint32_t tftp_request(uint8_t *m, uint32_t cap, uint16_t opcode,
+                             const char *filename)
+{
+    uint32_t n = 0;
+    wr16(m + n, opcode);
+    n += 2;
+    while (*filename) {
+        if (n + 9u > cap)          /* filename byte + "octet\0" + final \0 */
+            return 0;
+        m[n++] = (uint8_t)*filename++;
+    }
+    m[n++] = 0;
+    const char *mode = "octet";
+    for (int i = 0; mode[i]; i++)
+        m[n++] = (uint8_t)mode[i];
+    m[n++] = 0;
+    return n;
+}
+
+static int tftp_send_ack(const uint8_t server[4], uint16_t tid, uint16_t block)
+{
+    uint8_t p[4];
+    wr16(p, 4u);
+    wr16(p + 2, block);
+    return net_udp_send(server, TFTP_LOCAL_PORT, tid, p, sizeof p);
+}
+
+/* Wait for ACK(block) from the server's transfer port. *tid == 0 learns it
+ * from this ACK. 0 = acked, -1 = timeout, -2 = server ERROR. */
+static int tftp_wait_ack(const uint8_t server[4], uint16_t *tid, uint16_t block,
+                         uint32_t deadline, uint16_t *err_code,
+                         char *err_msg, uint32_t err_cap)
+{
+    for (;;) {
+        const uint8_t *p;
+        uint32_t plen;
+        uint16_t sport;
+        if (tftp_recv(server, TFTP_LOCAL_PORT, *tid, deadline,
+                      &p, &plen, &sport) < 0)
+            return -1;
+        if (plen < 2u)
+            continue;
+        uint16_t op = rd16(p);
+        if (op == 5u)
+            return tftp_server_error(p, plen, err_code, err_msg, err_cap);
+        if (op == 4u && plen >= 4u && rd16(p + 2) == block) {
+            if (!*tid)
+                *tid = sport;
+            return 0;
+        }
+        /* ACK for another block: a late duplicate, keep waiting. */
+    }
+}
+
+int net_tftp_get(const uint8_t server[4], const char *filename, uint16_t dport,
+                 void (*sink)(const uint8_t *data, uint32_t len, void *ctx),
+                 void *ctx, uint32_t *bytes_out,
+                 uint16_t *err_code, char *err_msg, uint32_t err_cap)
+{
+    uint8_t req[160];
+    uint32_t req_len = tftp_request(req, sizeof req, 1u, filename);
+    if (!req_len || !sink)
+        return -3;
+    if (bytes_out)
+        *bytes_out = 0;
+    if (err_code)
+        *err_code = 0;
+    if (err_msg && err_cap)
+        err_msg[0] = 0;
+
+    uint16_t tid = 0;            /* server transfer port, from DATA 1 */
+    uint16_t expect = 1;
+    uint16_t ack_block = 0;
+    int have_ack = 0;            /* 0: RRQ outstanding, 1: ACK outstanding */
+    int last_was_final = 0;
+    uint32_t total = 0;
+    unsigned timeouts = 0;
+
+    for (;;) {
+        int rc;
+        if (have_ack)
+            rc = tftp_send_ack(server, tid, ack_block);
+        else
+            rc = net_udp_send(server, TFTP_LOCAL_PORT, dport, req, req_len);
+        if (rc < 0 && ++timeouts > TFTP_RETRIES)
+            return -1;
+
+        uint32_t deadline = g_ms + TFTP_TIMEOUT_MS;
+        int timed_out = 1;
+        while ((int32_t)(deadline - g_ms) > 0) {
+            const uint8_t *p;
+            uint32_t plen;
+            uint16_t sport;
+            if (tftp_recv(server, TFTP_LOCAL_PORT, tid, deadline,
+                          &p, &plen, &sport) < 0)
+                break;
+            if (plen < 2u)
+                continue;
+            uint16_t op = rd16(p);
+            if (op == 5u)
+                return tftp_server_error(p, plen, err_code, err_msg, err_cap);
+            if (op != 3u || plen < 4u || plen - 4u > TFTP_BLOCK)
+                continue;
+
+            uint16_t block = rd16(p + 2);
+            if (!tid)
+                tid = sport;
+            if (block == expect) {
+                uint32_t data_len = plen - 4u;
+                sink(p + 4, data_len, ctx);
+                total += data_len;
+                ack_block = block;
+                have_ack = 1;
+                last_was_final = data_len < TFTP_BLOCK;
+                expect = (uint16_t)(expect + 1u);
+                timeouts = 0;
+                timed_out = 0;
+                break;
+            }
+            if (block == (uint16_t)(expect - 1u)) {
+                /* Retransmitted DATA (our ACK was lost): ACK it again,
+                   but do not deliver the payload twice. */
+                ack_block = block;
+                have_ack = 1;
+                timed_out = 0;
+                break;
+            }
+            /* Any other block number: not ours to act on, keep waiting. */
+        }
+
+        if (timed_out) {
+            if (++timeouts > TFTP_RETRIES) {
+                if (bytes_out)
+                    *bytes_out = total;
+                return -1;
+            }
+            continue;            /* resend the RRQ or the last ACK */
+        }
+        if (last_was_final) {
+            (void)tftp_send_ack(server, tid, ack_block);
+            if (bytes_out)
+                *bytes_out = total;
+            return 0;
+        }
+    }
+}
+
+int net_tftp_put(const uint8_t server[4], const char *filename, uint16_t dport,
+                 const uint8_t *src, uint32_t len, uint32_t *bytes_out,
+                 uint16_t *err_code, char *err_msg, uint32_t err_cap)
+{
+    uint8_t req[160];
+    uint32_t req_len = tftp_request(req, sizeof req, 2u, filename);
+    if (!req_len || (len && !src))
+        return -3;
+    if (bytes_out)
+        *bytes_out = 0;
+    if (err_code)
+        *err_code = 0;
+    if (err_msg && err_cap)
+        err_msg[0] = 0;
+
+    uint16_t tid = 0;
+    unsigned timeouts = 0;
+
+    /* WRQ, then wait for ACK 0, which also teaches us the transfer port. */
+    for (;;) {
+        (void)net_udp_send(server, TFTP_LOCAL_PORT, dport, req, req_len);
+        int rc = tftp_wait_ack(server, &tid, 0u, g_ms + TFTP_TIMEOUT_MS,
+                               err_code, err_msg, err_cap);
+        if (rc == 0)
+            break;
+        if (rc == -2)
+            return -2;
+        if (++timeouts > TFTP_RETRIES)
+            return -1;
+    }
+
+    uint32_t off = 0;
+    uint16_t block = 1;
+    for (;;) {
+        uint32_t chunk = len - off > TFTP_BLOCK ? TFTP_BLOCK : len - off;
+        uint8_t pkt[4 + TFTP_BLOCK];
+        wr16(pkt, 3u);
+        wr16(pkt + 2, block);
+        if (chunk)
+            memcpy(pkt + 4, src + off, chunk);
+
+        timeouts = 0;
+        for (;;) {
+            (void)net_udp_send(server, TFTP_LOCAL_PORT, tid, pkt, 4u + chunk);
+            int rc = tftp_wait_ack(server, &tid, block,
+                                   g_ms + TFTP_TIMEOUT_MS,
+                                   err_code, err_msg, err_cap);
+            if (rc == 0)
+                break;
+            if (rc == -2) {
+                if (bytes_out)
+                    *bytes_out = off;
+                return -2;
+            }
+            if (++timeouts > TFTP_RETRIES) {
+                if (bytes_out)
+                    *bytes_out = off;
+                return -1;
+            }
+        }
+
+        off += chunk;
+        if (chunk < TFTP_BLOCK) {
+            if (bytes_out)
+                *bytes_out = off;
+            return 0;
+        }
+        block = (uint16_t)(block + 1u);
+    }
+}
+
 void net_poll(void)
 {
     for (int budget = 0; budget < 8; budget++) {

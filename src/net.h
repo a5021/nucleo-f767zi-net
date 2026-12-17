@@ -73,4 +73,20 @@ struct net_dhcp_lease {
  * -2 = server NAK, -3 = offer but no ACK. Does not apply the lease. */
 int net_dhcp(struct net_dhcp_lease *lease, uint32_t timeout_ms);
 
+/* TFTP (RFC 1350, octet mode, 512-byte blocks, no options).
+ * get: sink() receives each DATA payload in order, ctx passed through.
+ * put: src[0..len) is uploaded; a len that is a multiple of 512 (0
+ * included) gets a final empty DATA block, as the RFC requires.
+ * The server's transfer port is learned from its first reply, and later
+ * packets must come from that port. Per-block timeout is 2 s with 5
+ * retries. Return 0 = ok, -1 = timeout, -2 = server ERROR (err_code and
+ * err_msg filled when given), -3 = bad argument. bytes_out may be 0. */
+int net_tftp_get(const uint8_t server[4], const char *filename, uint16_t dport,
+                 void (*sink)(const uint8_t *data, uint32_t len, void *ctx),
+                 void *ctx, uint32_t *bytes_out,
+                 uint16_t *err_code, char *err_msg, uint32_t err_cap);
+int net_tftp_put(const uint8_t server[4], const char *filename, uint16_t dport,
+                 const uint8_t *src, uint32_t len, uint32_t *bytes_out,
+                 uint16_t *err_code, char *err_msg, uint32_t err_cap);
+
 #endif

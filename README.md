@@ -52,6 +52,7 @@ Network commands:
 | `dns name [server] [port]` | resolve a name to an IPv4 address over UDP/53 |
 | `sntp [server]` | read the UTC time from an SNTP server (UDP/123) |
 | `dhcp` | DISCOVER/REQUEST a lease and apply address, mask, gateway, DNS |
+| `tftp get ip file [port]` / `tftp put ip file text...` | TFTP client (RFC 1350, octet): get prints the file plus an FNV-1a hash, put uploads the argument text |
 | `phyerr [secs]` | PHY/MAC error counters: link duty, MMC rx CRC/alignment, symbol errors |
 | `linkmon [secs]` | per-second link/energy duty, edges, up/down runs, reg 31 and BCR |
 | `loopback [mac\|phy\|off] [count]` | internal loopback, compare returned frames byte for byte |
