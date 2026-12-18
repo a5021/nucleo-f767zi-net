@@ -29,7 +29,7 @@ def reply(req, msg_type):
     r[4:8] = req[4:8]             # xid
     r[8:10] = req[8:10]
     r[10:12] = req[10:12]         # keep the broadcast flag
-    r[16:20] = ip4(LEASED) if msg_type == 2 else b'\x00' * 4
+    r[16:20] = ip4(LEASED) if msg_type in (2, 5) else b'\x00' * 4
     r[28:34] = req[28:34]         # chaddr
     r[236:240] = b'\x63\x82\x53\x63'
     o = 240

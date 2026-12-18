@@ -103,7 +103,15 @@ static unsigned rx_head, rx_tail;
 
 static void enqueue(const uint8_t *f, uint32_t len)
 {
-    memcpy(rxq[rx_tail % 64], f, len);
+    /* Ethernet pads short frames to 60 bytes; keep that on the virtual wire
+       so the receive paths must use the IPv4 total length, not frame len. */
+    uint8_t tmp[1600];
+    memcpy(tmp, f, len);
+    if (len < 60u) {
+        memset(tmp + len, 0, 60u - len);
+        len = 60u;
+    }
+    memcpy(rxq[rx_tail % 64], tmp, len);
     rxq_len[rx_tail % 64] = len;
     rx_tail++;
 }

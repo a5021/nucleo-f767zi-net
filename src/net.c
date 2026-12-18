@@ -193,6 +193,21 @@ static void ip_cpy(uint8_t dst[4], const uint8_t src[4])
         dst[i] = src[i];
 }
 
+/* Length of the IPv4 payload (L4 header + data) taken from the IPv4
+ * header. Ethernet pads frames shorter than 60 bytes, so the frame length
+ * is not the datagram length. Fragments are not handled: 0 is returned
+ * for them and for malformed headers. */
+static uint32_t ip_payload_len(const uint8_t *ip, uint32_t frame_l4)
+{
+    uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+    uint32_t tot = rd16(ip + 2);
+    if ((ip[0] >> 4) != 4u || ihl < 20u || tot < ihl || tot > frame_l4)
+        return 0;
+    if (rd16(ip + 6) & 0x3FFFu)     /* MF or fragment offset */
+        return 0;
+    return tot - ihl;
+}
+
 /* Wait until a frame arrives, returning its length or -1 on timeout.
    Link supervision keeps running: a command must not block the link task. */
 static int next_frame(uint32_t deadline)
@@ -499,7 +514,8 @@ static int tcp_pump(struct net_tcp *c, uint32_t deadline,
 
         const uint8_t *r = rx_frame + ETH_HDR;
         uint32_t ihl = (uint32_t)(r[0] & 0x0Fu) * 4u;
-        if (r[9] != 6u || ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 20u)
+        uint32_t l4 = ip_payload_len(r, (uint32_t)len - ETH_HDR);
+        if (r[9] != 6u || ihl < 20u || l4 < 20u)
             continue;
         if (!ip_eq(&r[12], c->ip) || !ip_eq(&r[16], my_ip))
             continue;
@@ -508,11 +524,11 @@ static int tcp_pump(struct net_tcp *c, uint32_t deadline,
         if (rd16(t + 0) != c->dport || rd16(t + 2) != c->sport)
             continue;
         uint32_t thl = (uint32_t)(t[12] >> 4) * 4u;
-        if (thl < 20u || (uint32_t)len < ETH_HDR + ihl + thl)
+        if (thl < 20u || l4 < thl)
             continue;
 
         const uint8_t *data = t + thl;
-        uint32_t dlen = (uint32_t)len - ETH_HDR - ihl - thl;
+        uint32_t dlen = l4 - thl;
         uint8_t flags = t[13];
         uint32_t pseq = rd32(t + 4);
         uint32_t pack = rd32(t + 8);
@@ -977,8 +993,8 @@ uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
 
         const uint8_t *ip = rx_frame + ETH_HDR;
         uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
-        if (ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 8u ||
-            !ip_eq(&ip[16], my_ip))
+        uint32_t l4 = ip_payload_len(ip, (uint32_t)len - ETH_HDR);
+        if (ihl < 20u || l4 < 8u || !ip_eq(&ip[16], my_ip))
             continue;
 
         if (ip[9] == 1u && ip[ihl] == 8u) {
@@ -990,7 +1006,7 @@ uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
             continue;
 
         nf++;
-        nb += (uint32_t)(len - ETH_HDR - ihl - 8u);
+        nb += l4 - 8u;
     }
 
     if (frames) *frames = nf;
@@ -1255,7 +1271,8 @@ int net_dns_a(const uint8_t server[4], const char *name, uint8_t out[4],
 
         const uint8_t *ip = rx_frame + ETH_HDR;
         uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
-        if (ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 8u)
+        uint32_t l4 = ip_payload_len(ip, (uint32_t)len - ETH_HDR);
+        if (ihl < 20u || l4 < 8u)
             continue;
         if (!ip_eq(&ip[16], my_ip))
             continue;
@@ -1273,7 +1290,7 @@ int net_dns_a(const uint8_t server[4], const char *name, uint8_t out[4],
             continue;
 
         const uint8_t *m = u + 8u;
-        uint32_t ml = (uint32_t)len - ETH_HDR - ihl - 8u;
+        uint32_t ml = l4 - 8u;
         if (ml < 12u || rd16(m) != id)
             continue;
         if (!(m[2] & 0x80u) || (m[3] & 0x0Fu) != 0u)
@@ -1349,7 +1366,8 @@ int net_sntp(const uint8_t server[4], uint32_t *unix_out, uint32_t *rtt_ms,
 
             const uint8_t *ip = rx_frame + ETH_HDR;
             uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
-            if (ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 8u)
+            uint32_t l4 = ip_payload_len(ip, (uint32_t)len - ETH_HDR);
+            if (ihl < 20u || l4 < 8u)
                 continue;
             if (!ip_eq(&ip[16], my_ip))
                 continue;
@@ -1367,7 +1385,7 @@ int net_sntp(const uint8_t server[4], uint32_t *unix_out, uint32_t *rtt_ms,
                 continue;
 
             const uint8_t *m = u + 8u;
-            uint32_t ml = (uint32_t)len - ETH_HDR - ihl - 8u;
+            uint32_t ml = l4 - 8u;
             if (ml < 48u || (m[0] & 0x07u) != 4u)   /* mode 4 = server */
                 continue;
 
@@ -1386,8 +1404,8 @@ int net_sntp(const uint8_t server[4], uint32_t *unix_out, uint32_t *rtt_ms,
 
 /* ---- DHCP client ---------------------------------------------------- */
 
-static uint8_t dhcp_payload(uint8_t *m, uint8_t type, const uint8_t req_ip[4],
-                            const uint8_t srv[4], uint32_t xid)
+static uint32_t dhcp_payload(uint8_t *m, uint8_t type, const uint8_t req_ip[4],
+                             const uint8_t srv[4], uint32_t xid)
 {
     for (int i = 0; i < 240; i++)
         m[i] = 0;
@@ -1427,7 +1445,8 @@ static uint8_t dhcp_payload(uint8_t *m, uint8_t type, const uint8_t req_ip[4],
         m[n++] = 6;
     }
     m[n++] = 255;
-    return (uint8_t)n;
+    /* REQUEST with options 50 and 54 is 256 bytes; do not narrow to 8 bits */
+    return n;
 }
 
 /* Find option code in the option area; returns length and sets *val. */
@@ -1515,15 +1534,15 @@ int net_dhcp(struct net_dhcp_lease *L, uint32_t timeout_ms)
 
             const uint8_t *ip = rx_frame + ETH_HDR;
             uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
-            if (ihl < 20u || ip[9] != 17u ||
-                (uint32_t)len < ETH_HDR + ihl + 8u)
+            uint32_t l4 = ip_payload_len(ip, (uint32_t)len - ETH_HDR);
+            if (ihl < 20u || ip[9] != 17u || l4 < 8u)
                 continue;
             const uint8_t *u = ip + ihl;
             if (rd16(u) != 67u || rd16(u + 2) != 68u)
                 continue;
 
             const uint8_t *m = u + 8u;
-            uint32_t ml = (uint32_t)len - ETH_HDR - ihl - 8u;
+            uint32_t ml = l4 - 8u;
             if (ml < 240u || m[0] != 2u || rd32(m + 4) != xid)
                 continue;
 
@@ -1604,7 +1623,8 @@ static int tftp_recv(const uint8_t server[4], uint16_t local_port,
 
         const uint8_t *ip = rx_frame + ETH_HDR;
         uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
-        if (ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 8u)
+        uint32_t l4 = ip_payload_len(ip, (uint32_t)len - ETH_HDR);
+        if (ihl < 20u || l4 < 8u)
             continue;
         if (!ip_eq(&ip[16], my_ip) || !ip_eq(&ip[12], server))
             continue;
@@ -1624,7 +1644,7 @@ static int tftp_recv(const uint8_t server[4], uint16_t local_port,
             continue;
 
         *payload = u + 8u;
-        *plen = (uint32_t)len - ETH_HDR - ihl - 8u;
+        *plen = l4 - 8u;
         *sport_out = rd16(u);
         return 0;
     }
