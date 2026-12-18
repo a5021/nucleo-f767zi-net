@@ -694,6 +694,13 @@ void net_tcp_close(struct net_tcp *c, uint32_t timeout_ms)
                 break;
             tcp_pump(c, deadline, 0, 0);
         }
+    } else if (c->state == NET_TCP_PEER_FIN) {
+        /* the peer closed first: finish our half with a FIN, no waiting */
+        uint32_t s0 = c->seq;
+        c->snd_max = s0 + 1u;
+        tcp_seg(c->ip, c->sport, c->dport, s0, c->ack,
+                TCP_FIN | TCP_ACK, 0, 0);
+        c->seq = s0 + 1u;
     }
     c->state = NET_TCP_CLOSED;
 }
@@ -727,6 +734,125 @@ int net_tcpecho(const uint8_t server[4], uint16_t port,
         return 0;
     if (rr == 1 || rr == 2)
         return 2;                      /* closed or reset before the full echo */
+    return -1;
+}
+
+/* Receive without a known length until the peer closes (FIN). 0 = closed
+ * in order, 2 = reset, -1 = timeout after 5 retries of duplicate ACKs. */
+int net_tcp_recv_all(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                     uint32_t timeout_ms)
+{
+    unsigned tries = 0;
+
+    for (;;) {
+        if (c->state == NET_TCP_PEER_FIN)
+            return 0;
+        if (c->state != NET_TCP_OPEN)
+            return 2;
+        uint32_t before = c->rx_total;
+        uint32_t deadline = g_ms + timeout_ms;
+        while ((int32_t)(deadline - g_ms) > 0 && c->state == NET_TCP_OPEN)
+            tcp_pump(c, deadline, sink, ctx);
+        if (c->state == NET_TCP_PEER_FIN)
+            return 0;
+        if (c->state != NET_TCP_OPEN)
+            return 2;
+        if (c->rx_total != before) {
+            tries = 0;                 /* progress within this window */
+            continue;
+        }
+        if (++tries > TCP_RETRIES)
+            return -1;
+        tcp_ack(c);                    /* duplicate ACK: nudge the peer */
+    }
+}
+
+/* Simplified HTTP/1.0 GET: the connection is closed by the server after
+ * the response, so the body is read until FIN. */
+struct http_sink_ctx {
+    net_tcp_sink sink;
+    void *ctx;
+    uint8_t head[12];
+    uint32_t head_len;
+    unsigned status;
+};
+
+static void http_sink(const uint8_t *d, uint32_t n, void *v)
+{
+    struct http_sink_ctx *h = (struct http_sink_ctx *)v;
+    for (uint32_t i = 0; i < n && h->head_len < 12u; i++)
+        h->head[h->head_len++] = d[i];
+    if (h->head_len == 12u && !h->status) {
+        /* "HTTP/1.x NNN": the status code is at bytes 9..11 */
+        const uint8_t *b = h->head;
+        if (b[0] == 'H' && b[1] == 'T' && b[2] == 'T' && b[3] == 'P' &&
+            b[4] == '/' && b[8] == ' ' &&
+            b[9] >= '0' && b[9] <= '9' && b[10] >= '0' && b[10] <= '9' &&
+            b[11] >= '0' && b[11] <= '9')
+            h->status = (unsigned)(b[9] - '0') * 100u +
+                        (unsigned)(b[10] - '0') * 10u + (unsigned)(b[11] - '0');
+    }
+    if (h->sink)
+        h->sink(d, n, h->ctx);
+}
+
+int net_http_get(const uint8_t server[4], uint16_t port, const char *path,
+                 net_tcp_sink sink, void *ctx, uint32_t *bytes_out,
+                 unsigned *status_out, uint32_t timeout_ms)
+{
+    char req[320];
+    char host[24];
+
+    if (!path || path[0] != '/')
+        return -3;
+    for (const char *p = path; *p; p++)
+        if ((uint8_t)*p <= 0x20u || (uint8_t)*p >= 0x7Fu)
+            return -3;
+    if (strlen(path) > 200u)
+        return -3;
+
+    if (port == 80u)
+        snprintf(host, sizeof host, "%u.%u.%u.%u",
+                 server[0], server[1], server[2], server[3]);
+    else
+        snprintf(host, sizeof host, "%u.%u.%u.%u:%u",
+                 server[0], server[1], server[2], server[3], port);
+
+    int rn = snprintf(req, sizeof req,
+                      "GET %s HTTP/1.0\r\nHost: %s\r\n"
+                      "User-Agent: f767-console\r\nConnection: close\r\n\r\n",
+                      path, host);
+    if (rn <= 0 || (uint32_t)rn >= sizeof req)
+        return -3;
+
+    struct http_sink_ctx hc;
+    hc.sink = sink;
+    hc.ctx = ctx;
+    hc.head_len = 0;
+    hc.status = 0;
+
+    struct net_tcp c;
+    int rc = net_tcp_open(&c, server, port, timeout_ms);
+    if (rc != 0)
+        return rc;                     /* 1 = refused, -1 = no answer */
+
+    int sr = net_tcp_send(&c, http_sink, &hc, req, (uint32_t)rn, timeout_ms);
+    int rr = 0;
+    if (sr == 0)
+        rr = net_tcp_recv_all(&c, http_sink, &hc, timeout_ms);
+    net_tcp_close(&c, timeout_ms);
+
+    if (bytes_out)
+        *bytes_out = c.rx_total;
+    if (status_out)
+        *status_out = hc.status;
+
+    if (sr != 0)
+        return sr == -2 ? 2 : -1;
+    if (rr == 0)
+        return 0;
+    if (rr == 2)
+        return 2;
     return -1;
 }
 

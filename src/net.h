@@ -107,6 +107,10 @@ int net_tcp_send(struct net_tcp *c, net_tcp_sink sink, void *ctx,
 int net_tcp_recv(struct net_tcp *c, net_tcp_sink sink, void *ctx,
                  uint32_t want, uint32_t timeout_ms);
 void net_tcp_close(struct net_tcp *c, uint32_t timeout_ms);
+/* Read until the peer closes (FIN). 0 = closed in order, 2 = reset,
+ * -1 = timeout. Needed when the length is not known in advance. */
+int net_tcp_recv_all(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                     uint32_t timeout_ms);
 
 /* One-shot echo round-trip: open, send payload, read len bytes back into
  * sink, close. 0 = full echo, 1 = refused, 2 = short echo / closed,
@@ -114,6 +118,16 @@ void net_tcp_close(struct net_tcp *c, uint32_t timeout_ms);
 int net_tcpecho(const uint8_t server[4], uint16_t port,
                 const void *payload, uint32_t len, net_tcp_sink sink,
                 void *ctx, uint32_t *echoed_out, uint32_t timeout_ms);
+
+/* HTTP/1.0 GET over the TCP client: sends "GET path HTTP/1.0" with
+ * Host and Connection: close, hands the whole response (headers and
+ * body) to sink and reads until the server closes. status_out receives
+ * the 3-digit code parsed from the status line, 0 if it was not there.
+ * 0 = ok, 1 = refused, 2 = reset or cut short, -1 = timeout,
+ * -3 = bad path or request too long. */
+int net_http_get(const uint8_t server[4], uint16_t port, const char *path,
+                 net_tcp_sink sink, void *ctx, uint32_t *bytes_out,
+                 unsigned *status_out, uint32_t timeout_ms);
 
 /* TFTP (RFC 1350, octet mode, 512-byte blocks, no options).
  * get: sink() receives each DATA payload in order, ctx passed through.

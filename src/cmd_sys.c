@@ -131,6 +131,7 @@ const cmd_t cmd_table[] = {
     {"dhcp", "dhcp", "get an address by DHCP and apply it", cmd_dhcp},
     {"tftp", "tftp get|put ip file [port|text...]", "TFTP client: get prints the file, put uploads text", cmd_tftp},
     {"tcpecho", "tcpecho a.b.c.d port [text...]", "TCP echo round-trip on one connection", cmd_tcpecho},
+    {"httpget", "httpget a.b.c.d [port] [path]", "HTTP/1.0 GET, prints response and status code", cmd_httpget},
     {"phyerr", "phyerr [secs]", "PHY/MAC error counters: link duty, MMC, symbol errors", cmd_phyerr},
     {"linkmon", "linkmon [secs]", "one line per second: link/energy duty, edges, runs, BCR", cmd_linkmon},
     {"loopback", "loopback [mac|phy|off] [count]", "internal loopback test, compare returned frames", cmd_loopback},

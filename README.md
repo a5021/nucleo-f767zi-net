@@ -54,6 +54,7 @@ Network commands:
 | `dhcp` | DISCOVER/REQUEST a lease and apply address, mask, gateway, DNS |
 | `tftp get ip file [port]` / `tftp put ip file text...` | TFTP client (RFC 1350, octet): get prints the file plus an FNV-1a hash, put uploads the argument text |
 | `tcpecho ip port [text...]` | one TCP connection to an echo server: send text, print the echo, load with 512-byte segments |
+| `httpget ip [port] [path]` | HTTP/1.0 GET, prints headers and body, reports the status code, size and FNV-1a |
 | `phyerr [secs]` | PHY/MAC error counters: link duty, MMC rx CRC/alignment, symbol errors |
 | `linkmon [secs]` | per-second link/energy duty, edges, up/down runs, reg 31 and BCR |
 | `loopback [mac\|phy\|off] [count]` | internal loopback, compare returned frames byte for byte |

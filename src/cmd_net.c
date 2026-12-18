@@ -1003,6 +1003,71 @@ int cmd_tcpecho(int argc, char **argv)
     return 1;
 }
 
+/* HTTP GET: prints the whole response (headers and body) with the same
+ * printer and FNV-1a hash as tftp get, then the parsed status code. */
+int cmd_httpget(int argc, char **argv)
+{
+    uint8_t ip[4];
+
+    if (argc < 2 || parse_ip(argv[1], ip) != 0) {
+        uart_puts("usage: httpget a.b.c.d [port] [path]\r\n"
+                  "       port defaults to 80, path to /\r\n");
+        return 1;
+    }
+
+    unsigned port = 80;
+    int path_arg = 2;
+    if (argc >= 3) {
+        const char *p = argv[2];
+        int digits = *p != 0;
+        for (const char *q = p; *q; q++)
+            if (*q < '0' || *q > '9')
+                digits = 0;
+        if (digits) {
+            port = decarg(p);
+            path_arg = 3;
+        }
+    }
+    if (port == 0 || port > 65535u) {
+        uart_puts("httpget: bad port\r\n");
+        return 1;
+    }
+    const char *path = (argc > path_arg) ? argv[path_arg] : "/";
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)   /* MAC off after reset */
+        eth_link_task();
+
+    struct tftp_sink s = { 0, 2166136261u };
+    uint32_t bytes = 0;
+    unsigned status = 0;
+    int rc = net_http_get(ip, (uint16_t)port, path, tftp_print, &s,
+                          &bytes, &status, 2000u);
+    if (rc == 0) {
+        uart_printf("\r\nhttpget: status %u, %u bytes, fnv1a %08x, %u ms\r\n",
+                    status, (unsigned)bytes, (unsigned)s.hash,
+                    (unsigned)(g_ms - t0));
+        return 0;
+    }
+    if (rc == 1) {
+        uart_printf("\r\nhttpget: %u.%u.%u.%u:%u refused (RST)\r\n",
+                    ip[0], ip[1], ip[2], ip[3], port);
+        return 1;
+    }
+    if (rc == 2) {
+        uart_printf("\r\nhttpget: connection reset or cut after %u bytes\r\n",
+                    (unsigned)bytes);
+        return 1;
+    }
+    if (rc == -1) {
+        uart_printf("httpget: no answer from %u.%u.%u.%u:%u\r\n",
+                    ip[0], ip[1], ip[2], ip[3], port);
+        return 1;
+    }
+    uart_puts("httpget: bad path (must start with /, no spaces, 200 max)\r\n");
+    return 1;
+}
+
 int cmd_phyerr(int argc, char **argv)
 {
     unsigned secs = (argc >= 2) ? decarg(argv[1]) : 5u;
