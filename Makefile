@@ -63,6 +63,9 @@ host-test:
 	cc -O1 -g -std=c11 -Wall -Wextra -Isrc \
 	  host_tests/http_test.c src/net.c -o $(BUILD)/http_test
 	$(BUILD)/http_test
+	cc -O1 -g -std=c11 -Wall -Wextra -Isrc \
+	  host_tests/net_test.c src/net.c -o $(BUILD)/net_test
+	$(BUILD)/net_test
 
 clean:
 	rm -rf $(BUILD)

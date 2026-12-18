@@ -268,7 +268,11 @@ static int peer_ready(const uint8_t ip[4], uint32_t timeout_ms)
 int net_ping(const uint8_t ip[4], uint16_t seq, uint32_t timeout_ms,
              uint32_t *rtt_ms)
 {
-    static const uint8_t payload[32] = { "0123456789abcdefghijklmnopqrstuv" };
+    static const uint8_t payload[32] = {
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+        'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
+        'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't',
+        'u', 'v' };
 
     if (peer_ready(ip, timeout_ms) != 0)
         return -1;
@@ -440,10 +444,11 @@ int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms,
         uint8_t flags = t[13];
         if (flags & 0x04u)                       /* RST: port closed */
             return 1;
-        if ((flags & 0x12u) == 0x12u) {          /* SYN-ACK: open */
+        if ((flags & 0x12u) == 0x12u && rd32(t + 8) == isn + 1u) {
+            /* SYN-ACK: open. The ACK must confirm our SYN; a SYN-ACK
+               with any other acknowledgement is not a reply to us. */
             /* close our side immediately: RST|ACK, no state is kept */
-            tcp_send(ip, sport, port, isn + 1u, rd16(t + 4) * 65536u
-                     + rd16(t + 6) + 1u, 0x14);
+            tcp_send(ip, sport, port, isn + 1u, rd32(t + 4) + 1u, 0x14);
             return 0;
         }
     }
