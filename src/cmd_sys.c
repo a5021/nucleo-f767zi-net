@@ -139,6 +139,7 @@ const cmd_t cmd_table[] = {
     {"ifconfig", "ifconfig [ip]", "show or set the IPv4 address", cmd_ifconfig},
     {"ethtest", "ethtest [n]", "PHY/MAC loopback self-test, n tries each (default 8)", cmd_ethtest},
     {"rxpin", "rxpin", "count edges on the RMII receive pins", cmd_rxpin},
+    {"refclk", "refclk [ms]", "measure the 50 MHz RMII REF_CLK on PA1 (TIM2)", cmd_refclk},
     {"arp", "arp <ip>", "send an ARP request and wait for a reply", cmd_arp},
     {"pins", "pins", "read levels of the RMII receive pins", cmd_pins},
     {"flapfix", "flapfix [0|1]", "restart the PHY link after a 3 s receive stall", cmd_flapfix},

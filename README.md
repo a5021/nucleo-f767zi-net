@@ -71,6 +71,7 @@ Network commands:
 | `sweep` | try every PHY speed/duplex with a matching MAC |
 | `anmon [secs]` | count autoneg pages received |
 | `rxpin`, `pins` | edge counts and levels of the RMII receive pins |
+| `refclk [ms]` | measure the 50 MHz RMII REF_CLK (PA1, TIM2 external clock) |
 
 ## Status
 

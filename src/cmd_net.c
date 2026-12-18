@@ -1473,6 +1473,65 @@ int cmd_ethtest(int argc, char **argv)
     return 0;
 }
 
+/* Measure the RMII REF_CLK on PA1 (50 MHz when the PHY and its crystal
+ * are healthy). PA1 is ETH_REF_CLK (AF11) in normal operation and
+ * TIM2_CH2 (AF1), so TIM2 is put in external clock mode 1 and counts
+ * incoming edges. The pin is restored afterwards; the MAC loses its clock
+ * only for the duration of the window. */
+int cmd_refclk(int argc, char **argv)
+{
+    unsigned ms = (argc >= 2) ? decarg(argv[1]) : 2000u;
+    if (ms < 100u || ms > 10000u)
+        ms = 2000u;
+
+    uint32_t base = 0x40020000u;          /* GPIOA */
+    uint32_t moder = GPIO_MODER(base), ospeed = GPIO_OSPEEDR(base);
+    uint32_t pupdr = GPIO_PUPDR(base), afrl = GPIO_AFRL(base);
+
+    RCC_APB1ENR |= 1u;                    /* TIM2 */
+    (void)RCC_APB1ENR;
+
+    /* Timers clock 180 MHz instead of 90 MHz (DCKCFGR1.TIMPRE), so the
+       synchronizer samples the 50 MHz input fast enough to count it. */
+    uint32_t dck = REG32(RCC_BASE + 0x8Cu);
+    REG32(RCC_BASE + 0x8Cu) = dck | (1u << 24);
+    (void)REG32(RCC_BASE + 0x8Cu);
+
+    GPIO_MODER(base) = (GPIO_MODER(base) & ~(3u << 2)) | (2u << 2);
+    GPIO_OSPEEDR(base) |= (3u << 2);
+    GPIO_PUPDR(base) &= ~(3u << 2);
+    GPIO_AFRL(base) = (GPIO_AFRL(base) & ~(0xFu << 4)) | (1u << 4);  /* AF1 */
+
+    uint32_t tim = 0x40000000u;           /* TIM2 */
+    REG32(tim + 0x00) = 0;                /* CR1: stopped */
+    REG32(tim + 0x08) = 0x0067u;          /* SMCR: TS=TI2FP2, SMS=ext clock 1 */
+    REG32(tim + 0x18) = 0x0100u;          /* CCMR1: CC2S=01, TI2 input */
+    REG32(tim + 0x20) = 0x0010u;          /* CCER: capture enable ch2 */
+    REG32(tim + 0x14) = 1u;               /* EGR: UG */
+    REG32(tim + 0x24) = 0;                /* CNT */
+    REG32(tim + 0x28) = 0;                /* PSC */
+    REG32(tim + 0x00) = 1u;               /* CEN */
+
+    uint32_t t0 = g_ms;
+    while (g_ms - t0 < ms) {}
+    uint32_t cnt = REG32(tim + 0x24);
+    uint32_t el = g_ms - t0;
+    REG32(tim + 0x00) = 0;
+    REG32(RCC_BASE + 0x8Cu) = dck;
+
+    GPIO_MODER(base) = moder;
+    GPIO_OSPEEDR(base) = ospeed;
+    GPIO_PUPDR(base) = pupdr;
+    GPIO_AFRL(base) = afrl;
+    RCC_APB1ENR &= ~1u;
+
+    uint32_t khz = el ? cnt / el : 0;     /* edges per ms = kHz */
+    uart_printf("refclk: %u edges in %u ms = %u.%03u MHz "
+                "(nominal 50.000; HSI16 timebase reads ~49.2)\r\n",
+                (unsigned)cnt, (unsigned)el, khz / 1000u, khz % 1000u);
+    return 0;
+}
+
 int cmd_rxpin(int argc, char **argv)
 {
     int loop = (argc >= 2 && argv[1][0] == 'l');

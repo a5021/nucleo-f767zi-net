@@ -37,6 +37,7 @@ int cmd_anprobe(int argc, char **argv);
 int cmd_ifconfig(int argc, char **argv);
 int cmd_ethtest(int argc, char **argv);
 int cmd_rxpin(int argc, char **argv);
+int cmd_refclk(int argc, char **argv);
 int cmd_arp(int argc, char **argv);
 int cmd_pins(int argc, char **argv);
 int cmd_flapfix(int argc, char **argv);
