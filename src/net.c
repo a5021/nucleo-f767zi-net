@@ -280,18 +280,16 @@ static int peer_ready(const uint8_t ip[4], uint32_t timeout_ms)
     return 0;
 }
 
-int net_ping(const uint8_t ip[4], uint16_t seq, uint32_t timeout_ms,
-             uint32_t *rtt_ms)
+static void next_hop(const uint8_t dst[4], uint8_t hop[4]);
+
+/* Build and send one ICMP echo request with the given TTL. */
+static int ping_send(const uint8_t ip[4], uint16_t seq, uint8_t ttl)
 {
     static const uint8_t payload[32] = {
         '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
         'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j',
         'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't',
         'u', 'v' };
-
-    if (peer_ready(ip, timeout_ms) != 0)
-        return -1;
-
     const uint32_t iplen = 20u + 8u + sizeof payload;
     uint8_t *f = tx_frame;
 
@@ -307,7 +305,7 @@ int net_ping(const uint8_t ip[4], uint16_t seq, uint32_t timeout_ms,
     wr16(ip_h + 2, (uint16_t)iplen);
     wr16(ip_h + 4, seq);                  /* id: unique per request */
     wr16(ip_h + 6, 0);
-    ip_h[8] = 64;
+    ip_h[8] = ttl;
     ip_h[9] = 1;                          /* ICMP */
     ip_h[10] = 0;
     ip_h[11] = 0;
@@ -325,8 +323,20 @@ int net_ping(const uint8_t ip[4], uint16_t seq, uint32_t timeout_ms,
         ic[8 + i] = payload[i];
     wr16(ic + 2, fold(sum16(ic, 8u + sizeof payload, 0)));
 
+    return eth_send(f, ETH_HDR + iplen);
+}
+
+int net_ping(const uint8_t ip[4], uint16_t seq, uint32_t timeout_ms,
+             uint32_t *rtt_ms)
+{
+    uint8_t gw[4];
+
+    next_hop(ip, gw);
+    if (peer_ready(gw, timeout_ms) != 0)
+        return -1;
+
     uint32_t t0 = g_ms;
-    if (eth_send(f, ETH_HDR + iplen) < 0)
+    if (ping_send(ip, seq, 64) < 0)
         return -1;
 
     uint32_t deadline = t0 + timeout_ms;
@@ -348,6 +358,86 @@ int net_ping(const uint8_t ip[4], uint16_t seq, uint32_t timeout_ms,
         if (rtt_ms)
             *rtt_ms = g_ms - t0;
         return 0;
+    }
+}
+
+/* One traceroute probe: send an ICMP echo request to dst with the given
+ * TTL. A router on the way answers with ICMP time-exceeded (type 11)
+ * quoting our probe; the destination answers with an echo reply (type 0).
+ * On success hop[] gets the answering address, *reached is 1 for the
+ * destination itself. 0 = an answer arrived, -1 = timeout. */
+int net_trace_hop(const uint8_t dst[4], uint16_t seq, uint8_t ttl,
+                  uint32_t timeout_ms, uint8_t hop[4], int *reached,
+                  uint32_t *rtt_ms)
+{
+    uint8_t gw[4];
+
+    next_hop(dst, gw);
+    if (peer_ready(gw, timeout_ms) != 0)
+        return -1;
+
+    uint32_t t0 = g_ms;
+    if (ping_send(dst, seq, ttl) < 0)
+        return -1;
+
+    uint32_t deadline = t0 + timeout_ms;
+    for (;;) {
+        int len = next_frame(deadline);
+        if (len < 0)
+            return -1;
+        uint16_t et = rd16(rx_frame + 12);
+        if (et == 0x0806u) {
+            const uint8_t *a = rx_frame + ETH_HDR;
+            if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                ip_eq(&a[24], my_ip)) {
+                n_arp++;
+                answer_arp(rx_frame);
+            }
+            continue;
+        }
+        if (et != 0x0800u)
+            continue;
+        const uint8_t *r = rx_frame + ETH_HDR;
+        uint32_t ihl = (uint32_t)(r[0] & 0x0Fu) * 4u;
+        uint32_t l4 = ip_payload_len(r, (uint32_t)len - ETH_HDR);
+        if (r[9] != 1u || ihl < 20u || l4 < 8u || !ip_eq(&r[16], my_ip))
+            continue;
+        const uint8_t *ri = r + ihl;
+
+        if (ri[0] == 0u) {                      /* echo reply */
+            if (rd16(ri + 4) == 0x1234u && rd16(ri + 6) == seq &&
+                ip_eq(&r[12], dst)) {
+                ip_cpy(hop, &r[12]);
+                if (rtt_ms)
+                    *rtt_ms = g_ms - t0;
+                if (reached)
+                    *reached = 1;
+                return 0;
+            }
+            continue;
+        }
+        if (ri[0] == 11u) {                     /* time exceeded */
+            if (l4 < 8u + 20u + 8u)
+                continue;
+            const uint8_t *in = ri + 8u;        /* original IP header */
+            uint32_t in_ihl = (uint32_t)(in[0] & 0x0Fu) * 4u;
+            if ((in[0] >> 4) != 4u || in_ihl < 20u ||
+                l4 < 8u + in_ihl + 8u)
+                continue;
+            if (in[9] != 1u || !ip_eq(&in[16], dst))
+                continue;
+            const uint8_t *ii = in + in_ihl;
+            if (ii[0] != 8u || rd16(ii + 4) != 0x1234u ||
+                rd16(ii + 6) != seq)
+                continue;
+            ip_cpy(hop, &r[12]);
+            if (rtt_ms)
+                *rtt_ms = g_ms - t0;
+            if (reached)
+                *reached = 0;
+            return 0;
+        }
     }
 }
 

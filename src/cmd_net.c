@@ -1368,19 +1368,229 @@ int cmd_anprobe(int argc, char **argv)
     return 0;
 }
 
+int cmd_traceroute(int argc, char **argv)
+{
+    uint8_t dst[4];
+    if (argc < 2 || parse_ip(argv[1], dst) != 0) {
+        uart_puts("usage: traceroute a.b.c.d [max hops]\r\n");
+        return 1;
+    }
+    unsigned max = (argc >= 3) ? decarg(argv[2]) : 30u;
+    if (max < 1u || max > 64u)
+        max = 30u;
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)   /* MAC off after reset */
+        eth_link_task();
+
+    uart_printf("traceroute to %u.%u.%u.%u, %u hops max, 1000 ms timeout\r\n",
+                dst[0], dst[1], dst[2], dst[3], max);
+    unsigned timeouts = 0;
+    for (unsigned h = 1; h <= max; h++) {
+        uint8_t hop[4] = { 0, 0, 0, 0 };
+        int reached = 0;
+        uint32_t rtt = 0;
+        if (net_trace_hop(dst, (uint16_t)h, (uint8_t)h, 1000u, hop,
+                          &reached, &rtt) != 0) {
+            uart_printf(" %2u  *\r\n", h);
+            if (++timeouts >= 3u)
+                break;
+            continue;
+        }
+        timeouts = 0;
+        uart_printf(" %2u  %u.%u.%u.%u  %u ms\r\n", h,
+                    hop[0], hop[1], hop[2], hop[3], (unsigned)rtt);
+        if (reached) {
+            uart_printf("traceroute: reached %u.%u.%u.%u in %u hops\r\n",
+                        dst[0], dst[1], dst[2], dst[3], h);
+            return 0;
+        }
+    }
+    uart_puts("traceroute: destination not reached\r\n");
+    return 1;
+}
+
+/* Passive frame printer: prints the first 200 frames matching the filter
+ * (all, arp, ip, icmp, tcp, udp) during the window. Answers nothing. */
+static int word_is(const char *s, const char *w)
+{
+    while (*w)
+        if (*s++ != *w++)
+            return 0;
+    return *s == 0;
+}
+
+static void sniff_flags(char *out, uint8_t fl)
+{
+    static const char names[6] = { 'F', 'S', 'R', 'P', 'A', 'U' };
+    static const uint8_t bits[6] = { 1, 2, 4, 8, 16, 32 };
+    unsigned n = 0;
+    for (int i = 0; i < 6; i++)
+        if (fl & bits[i])
+            out[n++] = names[i];
+    out[n] = 0;
+}
+
+int cmd_sniff(int argc, char **argv)
+{
+    unsigned secs = (argc >= 2) ? decarg(argv[1]) : 5u;
+    if (secs < 1u || secs > 120u)
+        secs = 5u;
+    const char *filter = (argc >= 3) ? argv[2] : "all";
+    int f_all = word_is(filter, "all");
+    int f_arp = f_all || word_is(filter, "arp");
+    int f_ip = f_all || word_is(filter, "ip") || word_is(filter, "icmp") ||
+               word_is(filter, "tcp") || word_is(filter, "udp");
+    int f_icmp = f_all || word_is(filter, "icmp");
+    int f_tcp = f_all || word_is(filter, "tcp");
+    int f_udp = f_all || word_is(filter, "udp");
+    if (!f_arp && !f_ip) {
+        uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp]\r\n");
+        return 1;
+    }
+
+    static uint8_t f[1600];
+    unsigned shown = 0;
+    uint32_t t0 = g_ms;
+    uart_printf("sniff %u s, filter %s\r\n", secs, filter);
+    while (g_ms - t0 < secs * 1000u && shown < 200u) {
+        int len = eth_recv(f, sizeof f);
+        if (len < 14) {
+            eth_link_task();
+            continue;
+        }
+        uint32_t t = g_ms - t0;
+        uint16_t et = (uint16_t)(((uint16_t)f[12] << 8) | f[13]);
+
+        if (et == 0x0806u) {
+            if (!f_arp || len < 14 + 28)
+                continue;
+            const uint8_t *a = f + 14;
+            unsigned op = ((unsigned)a[6] << 8) | a[7];
+            if (op == 1u)
+                uart_printf(" %5u ARP  who has %u.%u.%u.%u tell %u.%u.%u.%u\r\n",
+                            (unsigned)t, a[24], a[25], a[26], a[27],
+                            a[14], a[15], a[16], a[17]);
+            else if (op == 2u)
+                uart_printf(" %5u ARP  %u.%u.%u.%u is at "
+                            "%02x:%02x:%02x:%02x:%02x:%02x\r\n",
+                            (unsigned)t, a[14], a[15], a[16], a[17],
+                            a[8], a[9], a[10], a[11], a[12], a[13]);
+            else
+                uart_printf(" %5u ARP  op %u len %d\r\n", (unsigned)t, op, len);
+            shown++;
+            continue;
+        }
+        if (et != 0x0800u) {
+            if (f_all) {
+                uart_printf(" %5u ETH  type %04x len %d\r\n",
+                            (unsigned)t, et, len);
+                shown++;
+            }
+            continue;
+        }
+        if (!f_ip)
+            continue;
+
+        const uint8_t *ip = f + 14;
+        uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+        uint32_t tot = ((uint32_t)ip[2] << 8) | ip[3];
+        if ((ip[0] >> 4) != 4u || ihl < 20u || tot < ihl ||
+            tot > (uint32_t)len - 14u)
+            continue;
+        if (((((uint32_t)ip[6] << 8) | ip[7])) & 0x3FFFu)   /* fragments */
+            continue;
+        uint32_t l4 = tot - ihl;
+        const uint8_t *p = ip + ihl;
+
+        if (ip[9] == 1u) {
+            if (!f_icmp || l4 < 8u)
+                continue;
+            unsigned type = p[0], code = p[1];
+            if (type == 8u || type == 0u)
+                uart_printf(" %5u ICMP %s %u.%u.%u.%u -> %u.%u.%u.%u "
+                            "id %04x seq %u\r\n",
+                            (unsigned)t, type == 8u ? "echo-req" : "echo-rep",
+                            ip[12], ip[13], ip[14], ip[15],
+                            ip[16], ip[17], ip[18], ip[19],
+                            ((unsigned)p[4] << 8) | p[5],
+                            ((unsigned)p[6] << 8) | p[7]);
+            else
+                uart_printf(" %5u ICMP type %u code %u len %u\r\n",
+                            (unsigned)t, type, code, (unsigned)(l4 - 8u));
+        } else if (ip[9] == 6u) {
+            if (!f_tcp || l4 < 20u)
+                continue;
+            uint32_t thl = (uint32_t)(p[12] >> 4) * 4u;
+            if (thl < 20u || l4 < thl)
+                continue;
+            char fl[8];
+            sniff_flags(fl, p[13]);
+            uart_printf(" %5u TCP  %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u [%s] len %u\r\n",
+                        (unsigned)t, ip[12], ip[13], ip[14], ip[15],
+                        ((unsigned)p[0] << 8) | p[1],
+                        ip[16], ip[17], ip[18], ip[19],
+                        ((unsigned)p[2] << 8) | p[3], fl,
+                        (unsigned)(l4 - thl));
+        } else if (ip[9] == 17u) {
+            if (!f_udp || l4 < 8u)
+                continue;
+            uart_printf(" %5u UDP  %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u len %u\r\n",
+                        (unsigned)t, ip[12], ip[13], ip[14], ip[15],
+                        ((unsigned)p[0] << 8) | p[1],
+                        ip[16], ip[17], ip[18], ip[19],
+                        ((unsigned)p[2] << 8) | p[3],
+                        (unsigned)(l4 - 8u));
+        } else {
+            if (!f_all && !word_is(filter, "ip"))
+                continue;
+            uart_printf(" %5u IP   proto %u %u.%u.%u.%u -> %u.%u.%u.%u len %u\r\n",
+                        (unsigned)t, ip[9],
+                        ip[12], ip[13], ip[14], ip[15],
+                        ip[16], ip[17], ip[18], ip[19], (unsigned)(l4));
+        }
+        shown++;
+    }
+    if (shown >= 200u)
+        uart_puts("sniff: stopped after 200 frames\r\n");
+    uart_printf("sniff: %u frames\r\n", shown);
+    return 0;
+}
+
 int cmd_ifconfig(int argc, char **argv)
 {
-    if (argc >= 2) {
-        uint8_t ip[4];
-        if (parse_ip(argv[1], ip) != 0) {
-            uart_puts("usage: ifconfig [a.b.c.d]\r\n");
+    uint8_t v[4];
+
+    if (argc >= 3) {
+        if (parse_ip(argv[2], v) != 0) {
+            uart_puts("usage: ifconfig [ip|mask|gw|dns a.b.c.d]\r\n");
             return 1;
         }
-        net_set_ip(ip);
+        if (argv[1][0] == 'i' && argv[1][1] == 'p')
+            net_set_ip(v);
+        else if (argv[1][0] == 'm')
+            net_set_mask(v);
+        else if (argv[1][0] == 'g')
+            net_set_gateway(v);
+        else if (argv[1][0] == 'd')
+            net_set_dns(v);
+        else {
+            uart_puts("usage: ifconfig [ip|mask|gw|dns a.b.c.d]\r\n");
+            return 1;
+        }
+    } else if (argc == 2) {
+        if (parse_ip(argv[1], v) != 0) {
+            uart_puts("usage: ifconfig [ip|mask|gw|dns a.b.c.d]\r\n");
+            return 1;
+        }
+        net_set_ip(v);
     }
 
     const uint8_t *m = net_mac();
     const uint8_t *ip = net_ip();
+    const uint8_t *mask = net_mask();
+    const uint8_t *gw = net_gateway();
+    const uint8_t *dns = net_dns();
     uint32_t rxo, rxd, txo, txe, arp, icmp, other;
 
     eth_stats(&rxo, &rxd, &txo, &txe);
@@ -1388,7 +1598,10 @@ int cmd_ifconfig(int argc, char **argv)
 
     uart_printf("mac  %02x:%02x:%02x:%02x:%02x:%02x\r\n",
                 m[0], m[1], m[2], m[3], m[4], m[5]);
-    uart_printf("ip   %u.%u.%u.%u/24\r\n", ip[0], ip[1], ip[2], ip[3]);
+    uart_printf("ip   %u.%u.%u.%u\r\n", ip[0], ip[1], ip[2], ip[3]);
+    uart_printf("mask %u.%u.%u.%u\r\n", mask[0], mask[1], mask[2], mask[3]);
+    uart_printf("gw   %u.%u.%u.%u\r\n", gw[0], gw[1], gw[2], gw[3]);
+    uart_printf("dns  %u.%u.%u.%u\r\n", dns[0], dns[1], dns[2], dns[3]);
     uart_printf("link %s\r\n", eth_link_up() ? "up" : "down");
     uart_printf("rx %u (drop %u)  tx %u (err %u)  kick %u\r\n",
                 (unsigned)rxo, (unsigned)rxd, (unsigned)txo, (unsigned)txe,

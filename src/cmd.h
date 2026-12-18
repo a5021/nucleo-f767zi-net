@@ -19,6 +19,8 @@ const cmd_t *cmd_find(const char *name);
 int cmd_mii(int argc, char **argv);
 int cmd_tdr(int argc, char **argv);
 int cmd_ping(int argc, char **argv);
+int cmd_traceroute(int argc, char **argv);
+int cmd_sniff(int argc, char **argv);
 int cmd_tcping(int argc, char **argv);
 int cmd_udprate(int argc, char **argv);
 int cmd_lldp(int argc, char **argv);

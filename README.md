@@ -40,10 +40,12 @@ Network commands:
 
 | command | what it does |
 |---|---|
-| `ifconfig [ip]` | show or set the IPv4 address |
+| `ifconfig [ip\|mask\|gw\|dns a.b.c.d]` | show address, mask, gateway, DNS and counters, or set one field |
 | `mii [reg]` / `mii w reg val` | dump the PHY register map, or write one register |
 | `tdr` | TDR cable test: open/short per pair, distance is coarse (±5 m, 0 below resolution) |
 | `ping a.b.c.d [count]` | ICMP echo requests, one silent retry per packet |
+| `traceroute a.b.c.d [max hops]` | ICMP traceroute: increasing TTL, ICMP time-exceeded quotes the probe |
+| `sniff [secs] [all\|arp\|ip\|icmp\|tcp\|udp]` | passive frame printer for incoming traffic, first 200 frames |
 | `tcping a.b.c.d port [count]` | open a TCP port (SYN), report open/refused/timeout, close with RST |
 | `udprate tx ip [port] [secs]` / `udprate rx [port] [secs]` | UDP throughput, 1472-byte datagrams, payload Mbit/s |
 | `lldp [secs]` | show LLDP from the switch: chassis, port, system name, VLAN |

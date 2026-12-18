@@ -13,6 +13,14 @@ void net_poll(void);
 /* Send one ICMP echo request; 0 on reply, -1 on no reply. */
 int net_ping(const uint8_t ip[4], uint16_t seq, uint32_t timeout_ms, uint32_t *rtt_ms);
 
+/* One traceroute probe: ICMP echo request to dst with the given TTL.
+ * A router answers with ICMP time-exceeded, the destination with an echo
+ * reply. 0 = an answer arrived (hop[] = who answered, *reached = 1 when
+ * it was dst itself), -1 = timeout. */
+int net_trace_hop(const uint8_t dst[4], uint16_t seq, uint8_t ttl,
+                  uint32_t timeout_ms, uint8_t hop[4], int *reached,
+                  uint32_t *rtt_ms);
+
 /* Open a TCP connection with a SYN, then close it at once. 0 = open
  * (SYN-ACK), 1 = refused (RST), -1 = no answer. */
 int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms, uint32_t *rtt_ms);

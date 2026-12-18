@@ -121,6 +121,8 @@ const cmd_t cmd_table[] = {
     {"mii", "mii [reg]|[w reg val]", "dump or poke LAN8742A PHY registers", cmd_mii},
     {"tdr", "tdr", "TDR cable test: open/short and distance per pair", cmd_tdr},
     {"ping", "ping a.b.c.d [count]", "send ICMP echo requests", cmd_ping},
+    {"traceroute", "traceroute a.b.c.d [max hops]", "ICMP traceroute: routers reply with TTL exceeded", cmd_traceroute},
+    {"sniff", "sniff [secs] [all|arp|ip|icmp|tcp|udp]", "passively print incoming frame headers", cmd_sniff},
     {"tcping", "tcping a.b.c.d port [count]", "open and close a TCP port", cmd_tcping},
     {"udprate", "udprate tx a.b.c.d [port] [secs] | rx [port] [secs]", "UDP throughput test", cmd_udprate},
     {"lldp", "lldp [secs]", "show LLDP from the switch: chassis, port, VLAN", cmd_lldp},
