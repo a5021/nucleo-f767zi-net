@@ -79,7 +79,10 @@ ARP, ICMP echo responder, ICMP echo requester, ARP cache and TCP SYN probing all
 work against a router and a PC NIC. Measured 95-99% ICMP success.
 
 Known limitation: the LAN8742A on this board never decodes an FLP page
-(`LPA` stays `0x0001`, BMSR link bit 0), so autonegotiation never completes and
-the link periodically goes silent for one to three seconds. The driver therefore
-forces 100M full duplex and keeps the MAC enabled regardless of the link bit.
-See the comments in `src/eth.c`.
+(`LPA` stays `0x0001`), so autonegotiation never completes. The driver tries it
+for 5 s, then forces 100M full duplex. Auto-MDIX must be disabled at the same
+time (`SCSIR`/reg 27 = `0x8000`, forced MDI): in manual 100M mode with
+Auto-MDIX left on, the link comes up for ~200 ms, drops, and the auto-MDIX
+crossover timer (~2 s) swaps the pair before the next attempt, which measured
+about 10% link duty and 2/10 ping replies. With Auto-MDIX off the link is 100%
+and ping replies 10/10. See the comments in `src/eth.c`.

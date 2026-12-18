@@ -212,11 +212,22 @@ int cmd_mii(int argc, char **argv)
         }
         unsigned reg = 0, val = 0;
         for (const char *p = argv[2]; *p; p++) {
-            if (*p < '0' || *p > '9') {
+            unsigned d;
+            if (*p >= '0' && *p <= '9')
+                d = (unsigned)(*p - '0');
+            else if (*p >= 'a' && *p <= 'f')
+                d = 10u + (unsigned)(*p - 'a');
+            else if (*p >= 'A' && *p <= 'F')
+                d = 10u + (unsigned)(*p - 'A');
+            else {
                 uart_puts("bad reg\r\n");
                 return 1;
             }
-            reg = reg * 10u + (unsigned)(*p - '0');
+            reg = (reg << 4) | d;
+        }
+        if (reg > 31) {
+            uart_puts("reg 0..31\r\n");
+            return 1;
         }
         for (const char *p = argv[3]; *p; p++) {
             unsigned d;

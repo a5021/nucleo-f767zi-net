@@ -292,6 +292,12 @@ void eth_link_task(void)
             return;
         }
 
+        /* Manual 100M full with Auto-MDIX left enabled flaps: link comes
+           up for ~200 ms, drops, and the auto-MDIX crossover timer
+           (~2.2 s, the 1984 ms extension in ENCTR plus the base delay)
+           swaps the pair before the next attempt - measured 100% link
+           with SCSIR.AMDIXCTRL=1 forced MDI, 10% with Auto-MDIX on. */
+        mdio_write(0, 27, 0x8000);   /* SCSIR: disable Auto-MDIX, force MDI */
         mdio_write(0, 0, 0x2100);    /* 100M full, autoneg off */
         {
             uint32_t cfg = MAC_CONFIG_TE | MAC_CONFIG_RE;
