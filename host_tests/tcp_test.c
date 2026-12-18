@@ -11,10 +11,12 @@
 #include "net.h"
 #include "eth.h"
 #include "bsp.h"
+#include "csum_check.h"
 
 volatile uint32_t g_ms;
 int eth_link_auto = 1;
 int eth_flapfix;
+static unsigned bad_csum;
 
 static const uint8_t board_mac[6] = { 0x02, 0x80, 0xE1, 0xF7, 0x67, 0x01 };
 static const uint8_t server_mac[6] = { 0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC };
@@ -125,6 +127,7 @@ static uint32_t close_after;     /* send FIN after this many echo bytes, 0=never
 static int srv_established;
 static int srv_fin_sent;
 static uint32_t srv_isn;
+static uint32_t srv_isn_base;    /* first SYN: base + 0x1000 */
 static uint32_t srv_seq;         /* next new sequence the server will send */
 static uint32_t srv_una;         /* highest ack from the client */
 static uint32_t cli_next;        /* next client sequence expected */
@@ -211,7 +214,7 @@ static void generate(void)
             synack_drop_left--;
             return;
         }
-        srv_isn = 0x50000000u + (uint32_t)syn_count * 0x1000u;
+        srv_isn = srv_isn_base + (uint32_t)syn_count * 0x1000u;
         srv_seq = srv_isn + 1u;
         srv_una = srv_seq;
         cli_next = seq + 1u;
@@ -262,6 +265,8 @@ static void generate(void)
 
 int eth_send(const void *frame, uint32_t len)
 {
+    if (!tc_frame_csum_ok((const uint8_t *)frame, len))
+        bad_csum++;
     /* The server answers at once: a deferred reply would let a later
        client segment overwrite this one before the server saw it. */
     memcpy(last_tx, frame, len);
@@ -308,6 +313,7 @@ static void sim_reset(void)
     close_after = 0;
     srv_established = 0;
     srv_fin_sent = 0;
+    srv_isn_base = 0x50000000u;
     srv_isn = srv_seq = srv_una = cli_next = 0;
     echo_len = echo_sent = echo_seg_index = 0;
     memset(echo_buf, 0, sizeof echo_buf);
@@ -411,12 +417,34 @@ int main(void)
     CHECK(rc == -1, "silent rc=%d", rc);
     CHECK(syn_count == 6, "silent syn_count=%d (1 + 5 retries expected)", syn_count);
 
-    /* 8. bad arguments */
+    /* 8. client ISN near 2^32: our sequence numbers wrap during the echo */
+    sim_reset();
+    got_len = got_calls = 0;
+    echoed = 0;
+    g_ms = 0xDFFFFFF0u;              /* c->seq = 0x20000000 + g_ms = 0xFFFFFFF0 */
+    rc = net_tcpecho(server_ip, SRV_PORT, "wrap client isn", 15, sink, 0, &echoed, 2000);
+    CHECK(rc == 0, "wrap-client rc=%d", rc);
+    CHECK(got_len == 15 && memcmp(got_buf, "wrap client isn", 15) == 0,
+          "wrap-client content len=%u", (unsigned)got_len);
+
+    /* 9. server ISN near 2^32: its sequence numbers wrap during the echo */
+    sim_reset();
+    srv_isn_base = 0xFFFFEFFCu;      /* + 0x1000 -> SYN ISN 0xFFFFFFFC */
+    got_len = got_calls = 0;
+    echoed = 0;
+    rc = net_tcpecho(server_ip, SRV_PORT, "wrap server isn", 15, sink, 0, &echoed, 2000);
+    CHECK(rc == 0, "wrap-server rc=%d", rc);
+    CHECK(got_len == 15 && memcmp(got_buf, "wrap server isn", 15) == 0,
+          "wrap-server content len=%u", (unsigned)got_len);
+
+    /* 10. bad arguments */
     sim_reset();
     rc = net_tcpecho(server_ip, SRV_PORT, 0, 5, sink, 0, &echoed, 2000);
     CHECK(rc == -3, "null payload rc=%d", rc);
     rc = net_tcpecho(server_ip, SRV_PORT, "x", 0, sink, 0, &echoed, 2000);
     CHECK(rc == -3, "zero len rc=%d", rc);
+
+    CHECK(bad_csum == 0, "%u outgoing frame(s) with a bad checksum", bad_csum);
 
     if (failures) {
         printf("tcp simulation: %d failure(s)\n", failures);

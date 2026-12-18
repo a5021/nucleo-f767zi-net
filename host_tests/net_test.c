@@ -10,10 +10,12 @@
 #include "net.h"
 #include "eth.h"
 #include "bsp.h"
+#include "csum_check.h"
 
 volatile uint32_t g_ms;
 int eth_link_auto = 1;
 int eth_flapfix;
+static unsigned bad_csum;
 
 static const uint8_t board_mac[6] = { 0x02, 0x80, 0xE1, 0xF7, 0x67, 0x01 };
 static const uint8_t peer_ip[4] = { 192, 168, 1, 7 };
@@ -300,8 +302,126 @@ static void respond_tcp(const uint8_t *f)
     queue_tcp_seg(ip + 16, f, srv_port, cli_port, 7000, cli_seq + 1u, 0x12);
 }
 
+static int dns_mode = -1;       /* -1 off, 0 CNAME+A, 1 no A, 2 wrong id */
+static int dhcp_mode = -1;      /* -1 off, 0 OFFER/ACK, 1 NAK, 2 silent */
+static const uint8_t dhcp_leased[4] = { 192, 168, 64, 203 };
+static const uint8_t dhcp_gw[4] = { 192, 168, 64, 1 };
+
+static void respond_dns(const uint8_t *f, uint32_t len)
+{
+    if (dns_mode < 0)
+        return;
+    const uint8_t *ip = f + 14;
+    uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+    if (14u + ihl + 8u > len)
+        return;
+    const uint8_t *q = ip + ihl + 8u;
+    uint32_t qlen = get16(ip + 2) - ihl - 8u;
+    if (qlen < 12u)
+        return;
+
+    uint32_t off = 12;
+    while (off < qlen) {
+        uint8_t b = q[off];
+        if (b == 0) { off++; break; }
+        if (b & 0xC0u)
+            return;
+        off += 1u + b;
+    }
+    if (off + 4u > qlen)
+        return;
+    off += 4u;
+
+    uint8_t r[512];
+    memset(r, 0, sizeof r);
+    put16(r + 0, get16(q));
+    if (dns_mode == 2)
+        r[0] ^= 0x40u;
+    r[2] = 0x81; r[3] = 0x80;
+    put16(r + 4, 1);
+    put16(r + 6, dns_mode == 1 ? 1u : 2u);
+    memcpy(r + 12, q + 12, off - 12);
+    uint32_t n = 12 + (off - 12);
+
+    /* answer 1: CNAME (name pointer to the question, content "cdn") */
+    put16(r + n, 0xC00Cu); n += 2;
+    put16(r + n, 5); n += 2;
+    put16(r + n, 1); n += 2;
+    put32(r + n, 60); n += 4;
+    put16(r + n, 5); n += 2;
+    r[n++] = 3; r[n++] = 'c'; r[n++] = 'd'; r[n++] = 'n'; r[n++] = 0;
+
+    if (dns_mode == 0) {
+        /* answer 2: A record 9.8.7.6 */
+        put16(r + n, 0xC00Cu); n += 2;
+        put16(r + n, 1); n += 2;
+        put16(r + n, 1); n += 2;
+        put32(r + n, 60); n += 4;
+        put16(r + n, 4); n += 2;
+        r[n++] = 9; r[n++] = 8; r[n++] = 7; r[n++] = 6;
+    }
+    queue_udp(ip + 16, f, 53, 5300, r, n);
+}
+
+static void respond_dhcp(const uint8_t *f, uint32_t len)
+{
+    if (dhcp_mode < 0 || dhcp_mode == 2)
+        return;
+    const uint8_t *ip = f + 14;
+    uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+    if (14u + ihl + 8u + 244u > len)
+        return;
+    const uint8_t *q = ip + ihl + 8u;
+    uint32_t qlen = get16(ip + 2) - ihl - 8u;
+    if (q[0] != 1u)
+        return;
+
+    uint8_t mt = 0;
+    for (uint32_t i = 240; i + 2u < qlen; ) {
+        uint8_t c = q[i], l = q[i + 1];
+        if (c == 255)
+            break;
+        if (c == 0) { i++; continue; }
+        if (c == 53 && l == 1)
+            mt = q[i + 2];
+        i += 2u + l;
+    }
+    uint8_t rtype;
+    if (mt == 1)
+        rtype = 2;                 /* OFFER */
+    else if (mt == 3)
+        rtype = dhcp_mode == 1 ? 6 : 5;   /* ACK or NAK */
+    else
+        return;
+
+    uint8_t r[320];
+    memset(r, 0, sizeof r);
+    r[0] = 2; r[1] = 1; r[2] = 6;
+    memcpy(r + 4, q + 4, 4);
+    memcpy(r + 10, q + 10, 2);
+    if (rtype != 6)
+        memcpy(r + 16, dhcp_leased, 4);
+    memcpy(r + 28, q + 28, 6);
+    r[236] = 0x63; r[237] = 0x82; r[238] = 0x53; r[239] = 0x63;
+    uint32_t n = 240;
+    r[n++] = 53; r[n++] = 1; r[n++] = rtype;
+    r[n++] = 54; r[n++] = 4; memcpy(r + n, dhcp_gw, 4); n += 4;
+    if (rtype != 6) {
+        r[n++] = 1; r[n++] = 4; r[n++] = 255; r[n++] = 255;
+        r[n++] = 255; r[n++] = 0;
+        r[n++] = 3; r[n++] = 4; memcpy(r + n, dhcp_gw, 4); n += 4;
+        r[n++] = 6; r[n++] = 4; memcpy(r + n, dhcp_gw, 4); n += 4;
+        r[n++] = 51; r[n++] = 4;
+        r[n++] = 0; r[n++] = 0; r[n++] = 0x0E; r[n++] = 0x10;  /* 3600 */
+    }
+    r[n++] = 255;
+    queue_udp(dhcp_gw, peer_mac, 67, 68, r, n);
+}
+
 int eth_send(const void *frame, uint32_t len)
 {
+    if (!tc_frame_csum_ok((const uint8_t *)frame, len))
+        bad_csum++;
     const uint8_t *f = (const uint8_t *)frame;
     if (sent_n < MAX_SENT) {
         memcpy(sent_buf[sent_n], f, len);
@@ -323,7 +443,14 @@ int eth_send(const void *frame, uint32_t len)
     if (type != 0x0800u)
         return 0;
     const uint8_t *ip = f + 14;
-    if (ip[9] == 1u && ip[20] == 8u)
+    uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+    if (ip[9] == 17u && 14u + ihl + 8u <= len) {
+        const uint8_t *u = ip + ihl;
+        if (get16(u + 2) == 53u)
+            respond_dns(f, len);
+        else if (get16(u + 2) == 67u)
+            respond_dhcp(f, len);
+    } else if (ip[9] == 1u && ip[20] == 8u)
         respond_icmp(f, len);
     else if (ip[9] == 6u && (ip[33] & 0x02u) && get16(ip + 22) == (uint16_t)tcp_port)
         respond_tcp(f);
@@ -374,6 +501,8 @@ static void sim_reset(void)
     tcp_noise = 0;
     tcp_noise_only = 0;
     tcp_mode = TCP_OPEN;
+    dns_mode = -1;
+    dhcp_mode = -1;
     g_ms = 0;
     net_init();
     net_set_ip(ip);
@@ -383,7 +512,6 @@ static void sim_reset(void)
 
 int main(void)
 {
-    uint8_t ip[4];
     uint32_t rtt, nframes, nbytes;
 
     /* ================= net_ping ===================================== */
@@ -695,6 +823,169 @@ int main(void)
                 icmp_sent++;
         CHECK(icmp_sent == 1, "udp_count ICMP answer count=%d", icmp_sent);
     }
+
+    /* ================= net_poll: ARP + ICMP responders ============== */
+    sim_reset();
+    {
+        uint8_t a[28], icf[20 + 8 + 4];
+        static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+        static const uint8_t zero[6] = { 0, 0, 0, 0, 0, 0 };
+        memset(a, 0, sizeof a);
+        put16(a + 0, 1); put16(a + 2, 0x0800); a[4] = 6; a[5] = 4;
+        put16(a + 6, 1);
+        memcpy(a + 8, peer_mac, 6);
+        memcpy(a + 14, peer_ip, 4);
+        memcpy(a + 18, zero, 6);
+        memcpy(a + 24, net_ip(), 4);
+        queue_eth(0x0806u, bcast, peer_mac, a, sizeof a);
+        sent_n = 0;
+        net_poll();
+        CHECK(sent_n == 1, "poll ARP reply count %u", sent_n);
+        if (sent_n == 1) {
+            const uint8_t *f = sent_buf[0];
+            const uint8_t *ra = f + 14;
+            CHECK(get16(f + 12) == 0x0806u, "poll ARP type");
+            CHECK(get16(ra + 6) == 2u, "poll ARP op %u", get16(ra + 6));
+            CHECK(memcmp(ra + 8, board_mac, 6) == 0, "poll ARP sender mac");
+            CHECK(memcmp(ra + 14, net_ip(), 4) == 0, "poll ARP sender ip");
+            CHECK(memcmp(ra + 18, peer_mac, 6) == 0, "poll ARP target mac");
+            CHECK(memcmp(ra + 24, peer_ip, 4) == 0, "poll ARP target ip");
+        }
+
+        memset(icf, 0, sizeof icf);
+        icf[0] = 0x45; put16(icf + 2, (uint16_t)sizeof icf);
+        icf[8] = 64; icf[9] = 1;
+        memcpy(icf + 12, peer_ip, 4);
+        memcpy(icf + 16, net_ip(), 4);
+        put16(icf + 10, (uint16_t)~fold_sum(raw_sum(icf, 20, 0)));
+        uint8_t *ic = icf + 20;
+        ic[0] = 8; ic[1] = 0;
+        put16(ic + 4, 0x5555); put16(ic + 6, 7);
+        ic[8] = 'p'; ic[9] = 'o'; ic[10] = 'l'; ic[11] = 'l';
+        put16(ic + 2, (uint16_t)~fold_sum(raw_sum(ic, 12, 0)));
+        queue_eth(0x0800u, board_mac, peer_mac, icf, sizeof icf);
+        sent_n = 0;
+        net_poll();
+        CHECK(sent_n == 1, "poll ICMP reply count %u", sent_n);
+        if (sent_n == 1) {
+            const uint8_t *f = sent_buf[0];
+            const uint8_t *ric = f + 14 + 20;
+            CHECK(get16(f + 12) == 0x0800u && f[14 + 9] == 1, "poll ICMP frame");
+            CHECK(ric[0] == 0u && get16(ric + 4) == 0x5555u &&
+                  get16(ric + 6) == 7u, "poll ICMP reply fields");
+            CHECK(memcmp(ric + 8, "poll", 4) == 0, "poll ICMP payload");
+            CHECK(tc_frame_csum_ok(f, sent_len[0]), "poll ICMP reply checksum");
+        }
+
+        /* foreign destinations: ignored, nothing sent */
+        memcpy(a + 24, "\xC0\xA8\x01\x63", 4);       /* 192.168.1.99 */
+        queue_eth(0x0806u, bcast, peer_mac, a, sizeof a);
+        memcpy(icf + 16, "\xC0\xA8\x01\x63", 4);
+        put16(icf + 10, 0);
+        put16(icf + 10, (uint16_t)~fold_sum(raw_sum(icf, 20, 0)));
+        put16(ic + 2, 0);
+        put16(ic + 2, (uint16_t)~fold_sum(raw_sum(ic, 12, 0)));
+        queue_eth(0x0800u, board_mac, peer_mac, icf, sizeof icf);
+        sent_n = 0;
+        net_poll();
+        CHECK(sent_n == 0, "poll foreign frames sent %u frames", sent_n);
+        uint32_t na, ni, no;
+        net_counters(&na, &ni, &no);
+        CHECK(na >= 1 && ni >= 1, "poll counters arp %u icmp %u",
+              (unsigned)na, (unsigned)ni);
+    }
+
+    /* ================= DNS parser =================================== */
+    sim_reset();
+    add_host(peer_ip, peer_mac);
+    dns_mode = 0;
+    {
+        uint8_t out[4] = { 0, 0, 0, 0 };
+        uint16_t id = 0;
+        int r = net_dns_a(peer_ip, "example.com", out, 300u, &id, 53u);
+        CHECK(r == 0, "dns normal rc=%d", r);
+        CHECK(out[0] == 9 && out[1] == 8 && out[2] == 7 && out[3] == 6,
+              "dns A %u.%u.%u.%u", out[0], out[1], out[2], out[3]);
+    }
+    sim_reset();
+    add_host(peer_ip, peer_mac);
+    dns_mode = 1;
+    {
+        uint8_t out[4];
+        uint16_t id = 0;
+        int r = net_dns_a(peer_ip, "example.com", out, 300u, &id, 53u);
+        CHECK(r == -1, "dns-noA rc=%d", r);
+    }
+    sim_reset();
+    add_host(peer_ip, peer_mac);
+    dns_mode = 2;
+    {
+        uint8_t out[4];
+        uint16_t id = 0;
+        int r = net_dns_a(peer_ip, "example.com", out, 100u, &id, 53u);
+        CHECK(r == -1, "dns-wrong-id rc=%d", r);
+    }
+
+    /* ================= DHCP parser ================================== */
+    sim_reset();
+    dhcp_mode = 0;
+    {
+        struct net_dhcp_lease L;
+        memset(&L, 0, sizeof L);
+        int r = net_dhcp(&L, 1000u);
+        CHECK(r == 0, "dhcp rc=%d", r);
+        CHECK(L.ip[0] == 192 && L.ip[1] == 168 && L.ip[2] == 64 &&
+              L.ip[3] == 203, "dhcp ip %u.%u.%u.%u",
+              L.ip[0], L.ip[1], L.ip[2], L.ip[3]);
+        CHECK(L.mask[0] == 255 && L.mask[1] == 255 && L.mask[2] == 255 &&
+              L.mask[3] == 0, "dhcp mask");
+        CHECK(memcmp(L.gw, dhcp_gw, 4) == 0 &&
+              memcmp(L.dns, dhcp_gw, 4) == 0, "dhcp gw/dns");
+        CHECK(L.seconds == 3600u, "dhcp lease %u", (unsigned)L.seconds);
+    }
+    sim_reset();
+    dhcp_mode = 1;
+    {
+        struct net_dhcp_lease L;
+        int r = net_dhcp(&L, 1000u);
+        CHECK(r == -2, "dhcp-nak rc=%d", r);
+    }
+    sim_reset();
+    dhcp_mode = 2;
+    {
+        struct net_dhcp_lease L;
+        int r = net_dhcp(&L, 200u);
+        CHECK(r == -1, "dhcp-silent rc=%d", r);
+    }
+
+    /* ================= LLDP wait (VLAN tag allowed) ================= */
+    sim_reset();
+    {
+        uint8_t fr[64], oth[64], buf[80];
+        memset(fr, 0, sizeof fr);
+        memset(fr, 0xFF, 6);
+        memcpy(fr + 6, peer_mac, 6);
+        put16(fr + 12, 0x8100);
+        put16(fr + 14, 0x0001);
+        put16(fr + 16, 0x88CC);
+        for (unsigned i = 18; i < sizeof fr; i++)
+            fr[i] = (uint8_t)(i * 3u + 1u);
+        memset(oth, 0, sizeof oth);
+        memcpy(oth, board_mac, 6);
+        memcpy(oth + 6, peer_mac, 6);
+        put16(oth + 12, 0x0800);
+        enqueue(oth, sizeof oth);
+        enqueue(fr, sizeof fr);
+        int n = net_lldp_wait(100u, buf, sizeof buf);
+        CHECK(n == (int)sizeof fr, "lldp wait len %d", n);
+        CHECK(n == (int)sizeof fr && memcmp(buf, fr, sizeof fr) == 0,
+              "lldp wait content");
+        memset(buf, 0, sizeof buf);
+        n = net_lldp_wait(100u, buf, sizeof buf);
+        CHECK(n == 0, "lldp timeout len %d", n);
+    }
+
+    CHECK(bad_csum == 0, "%u outgoing frame(s) with a bad checksum", bad_csum);
 
     if (failures) {
         printf("net simulation: %d failure(s)\n", failures);

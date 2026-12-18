@@ -9,10 +9,12 @@
 #include "net.h"
 #include "eth.h"
 #include "bsp.h"
+#include "csum_check.h"
 
 volatile uint32_t g_ms;
 int eth_link_auto = 1;
 int eth_flapfix;
+static unsigned bad_csum;
 
 static const uint8_t board_mac[6] = { 0x02, 0x80, 0xE1, 0xF7, 0x67, 0x01 };
 static const uint8_t server_mac[6] = { 0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC };
@@ -211,6 +213,8 @@ static void generate(void)
 
 int eth_send(const void *frame, uint32_t len)
 {
+    if (!tc_frame_csum_ok((const uint8_t *)frame, len))
+        bad_csum++;
     memcpy(last_tx, frame, len);
     last_tx_len = len;
     generate();
@@ -363,6 +367,8 @@ int main(void)
                       &bytes, &status, 2000);
     CHECK(rc == -3, "crlf-path rc=%d", rc);
     CHECK(syn_count == 0, "bad-path sent %d SYNs", syn_count);
+
+    CHECK(bad_csum == 0, "%u outgoing frame(s) with a bad checksum", bad_csum);
 
     if (failures) {
         printf("http simulation: %d failure(s)\n", failures);
