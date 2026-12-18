@@ -176,8 +176,17 @@ static void answer_icmp(const uint8_t *req, uint32_t len)
 
 /* ---- outbound ARP + ICMP echo -------------------------------------- */
 
-static uint8_t peer_mac[6];
-static uint8_t peer_ip[4];
+static uint8_t peer_mac[6];             /* MAC of the peer being contacted */
+
+#define ARP_CACHE_SIZE 8u
+#define ARP_TTL_MS     60000u
+struct arp_cache_entry {
+    uint8_t ip[4];
+    uint8_t mac[6];
+    uint32_t expires;
+};
+static struct arp_cache_entry arp_cache[ARP_CACHE_SIZE];
+static unsigned arp_cache_next;
 
 static int ip_eq(const uint8_t a[4], const uint8_t b[4])
 {
@@ -267,16 +276,51 @@ static int arp_lookup(const uint8_t ip[4], uint32_t timeout_ms)
     }
 }
 
+static int arp_cache_find(const uint8_t ip[4])
+{
+    for (unsigned i = 0; i < ARP_CACHE_SIZE; i++)
+        if (ip_eq(arp_cache[i].ip, ip) &&
+            (int32_t)(arp_cache[i].expires - g_ms) > 0)
+            return (int)i;
+    return -1;
+}
+
+static void arp_cache_put(const uint8_t ip[4], const uint8_t mac[6])
+{
+    int slot = -1;
+    for (unsigned i = 0; i < ARP_CACHE_SIZE; i++)
+        if (ip_eq(arp_cache[i].ip, ip)) {
+            slot = (int)i;
+            break;
+        }
+    if (slot < 0) {
+        for (unsigned i = 0; i < ARP_CACHE_SIZE; i++)
+            if (arp_cache[i].expires == 0u) {
+                slot = (int)i;
+                break;
+            }
+    }
+    if (slot < 0) {
+        slot = (int)(arp_cache_next % ARP_CACHE_SIZE);
+        arp_cache_next++;
+    }
+    ip_cpy(arp_cache[slot].ip, ip);
+    for (int i = 0; i < 6; i++)
+        arp_cache[slot].mac[i] = mac[i];
+    arp_cache[slot].expires = g_ms + ARP_TTL_MS;
+}
+
 static int peer_ready(const uint8_t ip[4], uint32_t timeout_ms)
 {
-    static int have_peer;
-
-    if (have_peer && ip_eq(peer_ip, ip))
+    int slot = arp_cache_find(ip);
+    if (slot >= 0) {
+        for (int i = 0; i < 6; i++)
+            peer_mac[i] = arp_cache[slot].mac[i];
         return 0;
+    }
     if (arp_lookup(ip, timeout_ms) != 0)
         return -1;
-    ip_cpy(peer_ip, ip);
-    have_peer = 1;
+    arp_cache_put(ip, peer_mac);
     return 0;
 }
 
@@ -523,8 +567,10 @@ int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms,
                uint32_t *rtt_ms)
 {
     static uint16_t next_sport = 41000u;
+    uint8_t gw[4];
 
-    if (peer_ready(ip, timeout_ms) != 0)
+    next_hop(ip, gw);
+    if (peer_ready(gw, timeout_ms) != 0)
         return -1;
 
     uint16_t sport = next_sport++;
@@ -578,6 +624,10 @@ int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms,
 #define TCP_MSS 512u
 #define TCP_LOCAL_PORT 5303u
 #define TCP_RETRIES 5u
+
+/* Source ports: a fresh one per connection, so a reconnect to the same
+ * server port right after a close is not blocked by the peer's TIME_WAIT. */
+static uint16_t tcp_local_port = TCP_LOCAL_PORT;
 
 static void tcp_ack(struct net_tcp *c)
 {
@@ -687,7 +737,9 @@ int net_tcp_open(struct net_tcp *c, const uint8_t ip[4], uint16_t port,
 {
     for (int i = 0; i < 4; i++)
         c->ip[i] = ip[i];
-    c->sport = TCP_LOCAL_PORT;
+    c->sport = tcp_local_port++;
+    if (tcp_local_port < TCP_LOCAL_PORT || tcp_local_port > 60000u)
+        tcp_local_port = TCP_LOCAL_PORT;
     c->dport = port;
     c->seq = 0x20000000u + g_ms;
     c->ack = 0;
@@ -696,7 +748,9 @@ int net_tcp_open(struct net_tcp *c, const uint8_t ip[4], uint16_t port,
     c->rx_total = 0;
     c->state = NET_TCP_SYN_SENT;
 
-    if (peer_ready(ip, timeout_ms) != 0) {
+    uint8_t gw[4];
+    next_hop(ip, gw);
+    if (peer_ready(gw, timeout_ms) != 0) {
         c->state = NET_TCP_CLOSED;
         return -1;
     }
@@ -1383,6 +1437,56 @@ int net_lldp_wait(uint32_t duration_ms, uint8_t *buf, uint32_t maxlen)
         return (int)n;
     }
     return 0;
+}
+
+int net_lldp_parse(const uint8_t *f, uint32_t len, struct net_lldp_info *out)
+{
+    if (!f || !out || len < 14u)
+        return -1;
+    memset(out, 0, sizeof *out);
+    uint32_t off = 14u;
+    uint16_t et = rd16(f + 12);
+    if (et == 0x8100u) {
+        if (len < 18u)
+            return -1;
+        out->vlan = ((unsigned)(f[14] & 0x0Fu) << 8) | f[15];
+        et = rd16(f + 16);
+        off = 18u;
+    }
+    if (et != 0x88CCu)
+        return -1;
+
+    while (off + 2u <= len) {
+        unsigned h = ((unsigned)f[off] << 8) | f[off + 1u];
+        unsigned t = h >> 9;
+        unsigned tl = h & 0x1FFu;
+        off += 2u;
+        if (t == 0u) {
+            if (tl != 0u)
+                return -1;
+            out->end_seen = 1;
+            return 0;
+        }
+        if (off + tl > len)
+            return -1;
+        const uint8_t *v = f + off;
+        switch (t) {
+        case 1: out->chassis = v; out->chassis_len = tl; break;
+        case 2: out->port = v; out->port_len = tl; break;
+        case 3:
+            if (tl >= 2u)
+                out->ttl = ((unsigned)v[0] << 8) | v[1];
+            break;
+        case 4: out->port_desc = v; out->port_desc_len = tl; break;
+        case 5: out->system = v; out->system_len = tl; break;
+        case 6: out->sys_desc = v; out->sys_desc_len = tl; break;
+        case 8: out->mgmt = v; out->mgmt_len = tl; break;
+        default: break;
+        }
+        out->tlvs++;
+        off += tl;
+    }
+    return -1;
 }
 
 /* ---- ARP scan ------------------------------------------------------- */

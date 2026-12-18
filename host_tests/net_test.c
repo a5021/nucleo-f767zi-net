@@ -985,6 +985,92 @@ int main(void)
         CHECK(n == 0, "lldp timeout len %d", n);
     }
 
+    /* ================= ARP cache keeps several peers ================= */
+    sim_reset();
+    {
+        static const uint8_t ipa[4] = { 192, 168, 1, 70 };
+        static const uint8_t ipb[4] = { 192, 168, 1, 71 };
+        static const uint8_t ma[6] = { 0x02, 0, 0, 0, 0, 0x70 };
+        static const uint8_t mb[6] = { 0x02, 0, 0, 0, 0, 0x71 };
+        add_host(ipa, ma);
+        add_host(ipb, mb);
+        rc = net_udp_send(ipa, 5000, 5001, "a", 1);
+        CHECK(rc == 0 && arp_req_count == 1, "arp-cache A rc=%d arps=%u",
+              rc, arp_req_count);
+        rc = net_udp_send(ipb, 5000, 5001, "b", 1);
+        CHECK(rc == 0 && arp_req_count == 2, "arp-cache B rc=%d arps=%u",
+              rc, arp_req_count);
+        rc = net_udp_send(ipa, 5000, 5001, "c", 1);
+        CHECK(rc == 0 && arp_req_count == 2, "arp-cache A again rc=%d arps=%u",
+              rc, arp_req_count);
+        const uint8_t *f = sent_buf[sent_n - 1];
+        CHECK(memcmp(f, ma, 6) == 0, "arp-cache wrong mac for A");
+    }
+
+    /* ================= LLDP TLV parser ============================== */
+    {
+        uint8_t fr[128], vf[140];
+        uint32_t n = 0;
+        memcpy(fr, "\x01\x80\xC2\x00\x00\x0E", 6); n = 6;
+        memcpy(fr + 6, peer_mac, 6); n = 12;
+        put16(fr + 12, 0x88CCu); n = 14;
+        /* chassis: subtype 4 + MAC */
+        put16(fr + n, (uint16_t)((1u << 9) | 7u)); n += 2;
+        fr[n++] = 4; memcpy(fr + n, board_mac, 6); n += 6;
+        /* port: subtype 5 + "eth0" */
+        put16(fr + n, (uint16_t)((2u << 9) | 5u)); n += 2;
+        fr[n++] = 5; fr[n++] = 'e'; fr[n++] = 't'; fr[n++] = 'h'; fr[n++] = '0';
+        /* ttl 120 */
+        put16(fr + n, (uint16_t)((3u << 9) | 2u)); n += 2;
+        fr[n++] = 0; fr[n++] = 120;
+        /* system name "sw1" */
+        put16(fr + n, (uint16_t)((5u << 9) | 3u)); n += 2;
+        fr[n++] = 's'; fr[n++] = 'w'; fr[n++] = '1';
+        /* management address: 6 bytes, subtype 5, if 1, ip 10.0.0.1 */
+        put16(fr + n, (uint16_t)((8u << 9) | 6u)); n += 2;
+        fr[n++] = 5; fr[n++] = 1; fr[n++] = 10; fr[n++] = 0;
+        fr[n++] = 0; fr[n++] = 1;
+        uint32_t no_end = n;
+        put16(fr + n, 0); n += 2;                    /* end of LLDPDU */
+
+        struct net_lldp_info inf;
+        int r = net_lldp_parse(fr, n, &inf);
+        CHECK(r == 0, "lldp parse rc=%d", r);
+        CHECK(inf.end_seen == 1 && inf.vlan == 0 && inf.ttl == 120,
+              "lldp parse header end=%d vlan=%u ttl=%u",
+              inf.end_seen, inf.vlan, inf.ttl);
+        CHECK(inf.chassis_len == 7 && inf.chassis && inf.chassis[0] == 4 &&
+              memcmp(inf.chassis + 1, board_mac, 6) == 0, "lldp parse chassis");
+        CHECK(inf.port_len == 5 && inf.port && inf.port[0] == 5 &&
+              memcmp(inf.port + 1, "eth0", 4) == 0, "lldp parse port");
+        CHECK(inf.system_len == 3 && inf.system &&
+              memcmp(inf.system, "sw1", 3) == 0, "lldp parse system");
+        CHECK(inf.mgmt_len == 6 && inf.mgmt && inf.mgmt[2] == 10 &&
+              inf.mgmt[5] == 1, "lldp parse mgmt");
+        CHECK(inf.tlvs == 5, "lldp parse tlvs=%u", inf.tlvs);
+
+        /* VLAN tagged copy */
+        memcpy(vf, fr, 12);
+        put16(vf + 12, 0x8100u);
+        put16(vf + 14, 0x0005u);
+        put16(vf + 16, 0x88CCu);
+        memcpy(vf + 18, fr + 14, n - 14);
+        r = net_lldp_parse(vf, n + 4, &inf);
+        CHECK(r == 0 && inf.vlan == 5 && inf.ttl == 120,
+              "lldp parse vlan rc=%d vlan=%u ttl=%u", r, inf.vlan, inf.ttl);
+
+        /* missing end TLV -> malformed */
+        r = net_lldp_parse(fr, no_end, &inf);
+        CHECK(r == -1, "lldp parse no-end rc=%d", r);
+        /* TLV length past the frame -> malformed */
+        r = net_lldp_parse(fr, 14 + 2 + 3, &inf);
+        CHECK(r == -1, "lldp parse truncated rc=%d", r);
+        /* wrong ethertype */
+        put16(fr + 12, 0x0800u);
+        r = net_lldp_parse(fr, n, &inf);
+        CHECK(r == -1, "lldp parse wrong type rc=%d", r);
+    }
+
     CHECK(bad_csum == 0, "%u outgoing frame(s) with a bad checksum", bad_csum);
 
     if (failures) {

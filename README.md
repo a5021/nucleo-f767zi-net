@@ -23,10 +23,19 @@ Both L1 caches are disabled: I-cache on this chip hangs the core.
 ```
 make            # build/f767.elf, .bin, .hex
 make flash      # flash with pyocd
-make host-test  # unit test for the line editor on the host
+make host-test  # five host simulations: line editor, TFTP, TCP, HTTP, old commands
 ```
 
 Requires `arm-none-eabi-gcc`.
+
+Live regression against the board on the LAN (COM11, local servers on the PC):
+
+```
+python tools/live_check.py [board_ip] [pc_ip] [gateway]
+```
+
+It runs 16 checks: link, ping, DNS, traceroute, ping by name, SNTP, tcpecho,
+TFTP get/put, HTTP GET/POST, UDP send/listen, tcpserve, sniff, DHCP.
 
 ## Console
 
@@ -43,10 +52,10 @@ Network commands:
 | `ifconfig [ip\|mask\|gw\|dns a.b.c.d]` | show address, mask, gateway, DNS and counters, or set one field |
 | `mii [reg]` / `mii w reg val` | dump the PHY register map, or write one register |
 | `tdr` | TDR cable test: open/short per pair, distance is coarse (±5 m, 0 below resolution) |
-| `ping a.b.c.d [count]` | ICMP echo requests, one silent retry per packet |
-| `traceroute a.b.c.d [max hops]` | ICMP traceroute: increasing TTL, ICMP time-exceeded quotes the probe |
+| `ping host [count]` | ICMP echo requests (host name resolved through DNS), one silent retry per packet |
+| `traceroute host [max hops]` | ICMP traceroute: increasing TTL, ICMP time-exceeded quotes the probe |
 | `sniff [secs] [all\|arp\|ip\|icmp\|tcp\|udp]` | passive frame printer for incoming traffic, first 200 frames |
-| `tcping a.b.c.d port [count]` | open a TCP port (SYN), report open/refused/timeout, close with RST |
+| `tcping host port [count]` | open a TCP port (SYN), report open/refused/timeout, close with RST |
 | `udprate tx ip [port] [secs]` / `udprate rx [port] [secs]` | UDP throughput, 1472-byte datagrams, payload Mbit/s |
 | `lldp [secs]` | show LLDP from the switch: chassis, port, system name, VLAN |
 | `arpscan a.b.c.d [count] [ms]` | find hosts by ARP replies, print IP and MAC |
@@ -55,9 +64,9 @@ Network commands:
 | `sntp [server]` | read the UTC time from an SNTP server (UDP/123) |
 | `dhcp` | DISCOVER/REQUEST a lease and apply address, mask, gateway, DNS |
 | `tftp get ip file [port]` / `tftp put ip file text...` | TFTP client (RFC 1350, octet): get prints the file plus an FNV-1a hash, put uploads the argument text |
-| `tcpecho ip port [text...]` | one TCP connection to an echo server: send text, print the echo, load with 512-byte segments |
-| `httpget ip [port] [path]` | HTTP/1.0 GET, prints headers and body, reports the status code, size and FNV-1a |
-| `httppost ip [port] path [text...]` | HTTP/1.0 POST with a text body (up to 511 bytes), response as for GET |
+| `tcpecho host port [text...]` | one TCP connection to an echo server: send text, print the echo, load with 512-byte segments |
+| `httpget host [port] [path]` | HTTP/1.0 GET, prints headers and body, reports the status code, size and FNV-1a |
+| `httppost host [port] path [text...]` | HTTP/1.0 POST with a text body (up to 511 bytes), response as for GET |
 | `udpsend ip port text...` | send one UDP datagram (local port 5304) |
 | `udplisten [port] [secs]` | print incoming UDP datagrams on a port (default 5001, 5 s) |
 | `tcpserve [port] [secs]` | passive TCP echo server, accepts one connection (default 5000, 15 s) |
@@ -88,9 +97,14 @@ First working configuration, verified live on 2026-12-18 against a router
 - DHCP lease applied (address, mask, gateway, DNS, lease time);
 - DNS through the gateway, SNTP, TFTP get and put, TCP echo and HTTP GET
   (the router's page and a PC server) all pass;
+- ping, traceroute, tcping, tcpecho, httpget and httppost accept a host name
+  and resolve it through the configured DNS server; outgoing traffic uses an
+  8-entry ARP cache with a 60 s TTL;
 - `make host-test` passes five host simulations (line editor, TFTP, TCP,
-  HTTP and the older commands); the stubs pad short frames to 60 bytes,
-  so the receive paths must and do use the IPv4 total length.
+  HTTP and the older commands); every transmitted frame's IPv4/ICMP/TCP/UDP
+  checksum is verified, the stubs pad short frames to 60 bytes, and the DNS,
+  DHCP, LLDP TLV, ARP/ICMP responder and 2^32 sequence wrap cases are covered;
+- `tools/live_check.py` passes 16/16 checks against the board and the PC.
 
 Known limitation: the LAN8742A on this board never decodes an FLP page
 (`LPA` stays `0x0001`), so autonegotiation never completes. The driver tries it

@@ -24,6 +24,7 @@ static const uint8_t server_ip[4] = { 192, 168, 1, 99 };
 static const uint8_t board_ip[4] = { 192, 168, 1, 50 };
 #define SRV_PORT 4321u
 #define CLI_PORT 5303u
+static uint16_t cli_sport = CLI_PORT;   /* from the client's latest SYN */
 
 void eth_get_mac(uint8_t out[6]) { memcpy(out, board_mac, 6); }
 int eth_tx_ready(void) { return 1; }
@@ -147,7 +148,7 @@ static void srv_pump_echo(void)
     if (echo_sent != acked)
         return;
     if (close_after && echo_sent >= close_after) {
-        queue_tcp(SRV_PORT, CLI_PORT, srv_seq, cli_next, 0x11, 0, 0);
+        queue_tcp(SRV_PORT, cli_sport, srv_seq, cli_next, 0x11, 0, 0);
         srv_seq++;
         srv_fin_sent = 1;
         srv_established = 0;
@@ -163,7 +164,7 @@ static void srv_pump_echo(void)
         echo_seg_index++;
         return;
     }
-    queue_tcp(SRV_PORT, CLI_PORT, srv_seq, cli_next, 0x18 /* PSH|ACK */,
+    queue_tcp(SRV_PORT, cli_sport, srv_seq, cli_next, 0x18 /* PSH|ACK */,
               echo_buf + echo_sent, chunk);
     echo_sent += chunk;
     srv_seq += chunk;
@@ -176,7 +177,7 @@ static void srv_retransmit(void)
     if (off >= echo_sent)
         return;
     uint32_t chunk = echo_sent - off > echo_chunk ? echo_chunk : echo_sent - off;
-    queue_tcp(SRV_PORT, CLI_PORT, srv_isn + 1u + off, cli_next,
+    queue_tcp(SRV_PORT, cli_sport, srv_isn + 1u + off, cli_next,
               0x18 /* PSH|ACK */, echo_buf + off, chunk);
 }
 
@@ -193,8 +194,9 @@ static void generate(void)
         return;
     const uint8_t *t = ip + 20;
     uint32_t tl = last_tx_len - 14 - 20;
-    if (get16(t) != CLI_PORT || get16(t + 2) != SRV_PORT)
+    if (get16(t + 2) != SRV_PORT)
         return;
+    cli_sport = get16(t);
     uint32_t seq = get32(t + 4);
     uint32_t ack = get32(t + 8);
     uint8_t flags = t[13];
@@ -207,7 +209,7 @@ static void generate(void)
         if (srv_mode == SRV_SILENT)
             return;
         if (srv_mode == SRV_REFUSE) {
-            queue_tcp(SRV_PORT, CLI_PORT, 0, seq + 1u, 0x14 /* RST|ACK */, 0, 0);
+            queue_tcp(SRV_PORT, cli_sport, 0, seq + 1u, 0x14 /* RST|ACK */, 0, 0);
             return;
         }
         if (synack_drop_left > 0) {
@@ -219,7 +221,7 @@ static void generate(void)
         srv_una = srv_seq;
         cli_next = seq + 1u;
         srv_established = 1;
-        queue_tcp(SRV_PORT, CLI_PORT, srv_isn, cli_next, 0x12 /* SYN|ACK */, 0, 0);
+        queue_tcp(SRV_PORT, cli_sport, srv_isn, cli_next, 0x12 /* SYN|ACK */, 0, 0);
         return;
     }
     if (flags & 0x04)                /* RST from client */
@@ -230,9 +232,9 @@ static void generate(void)
     if (flags & 0x01) {              /* FIN */
         if (seq == cli_next)
             cli_next++;
-        queue_tcp(SRV_PORT, CLI_PORT, srv_seq, cli_next, 0x10 /* ACK */, 0, 0);
+        queue_tcp(SRV_PORT, cli_sport, srv_seq, cli_next, 0x10 /* ACK */, 0, 0);
         if (!srv_fin_sent) {
-            queue_tcp(SRV_PORT, CLI_PORT, srv_seq, cli_next, 0x11 /* FIN|ACK */, 0, 0);
+            queue_tcp(SRV_PORT, cli_sport, srv_seq, cli_next, 0x11 /* FIN|ACK */, 0, 0);
             srv_seq++;
             srv_fin_sent = 1;
         }
@@ -250,7 +252,7 @@ static void generate(void)
             ack_drop_left--;
             return;
         }
-        queue_tcp(SRV_PORT, CLI_PORT, srv_seq, cli_next, 0x10 /* ACK */, 0, 0);
+        queue_tcp(SRV_PORT, cli_sport, srv_seq, cli_next, 0x10 /* ACK */, 0, 0);
         srv_pump_echo();
         return;
     }

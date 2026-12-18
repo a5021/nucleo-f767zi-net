@@ -295,11 +295,48 @@ static int parse_ip(const char *s, uint8_t out[4])
     return *s ? -1 : 0;
 }
 
+/* Resolve an IPv4 literal or a host name through the configured DNS server
+ * (dns, else gateway, else the first host of the subnet). Prints the
+ * resolved address when a name had to be looked up. */
+static int parse_host(const char *s, uint8_t out[4])
+{
+    if (parse_ip(s, out) == 0)
+        return 0;
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)
+        eth_link_task();
+
+    uint8_t srv[4];
+    const uint8_t *d = net_dns();
+    const uint8_t *g = net_gateway();
+    const uint8_t *me = net_ip();
+    if (d[0] | d[1] | d[2] | d[3]) {
+        for (int i = 0; i < 4; i++)
+            srv[i] = d[i];
+    } else if (g[0] | g[1] | g[2] | g[3]) {
+        for (int i = 0; i < 4; i++)
+            srv[i] = g[i];
+    } else {
+        for (int i = 0; i < 4; i++)
+            srv[i] = me[i];
+        srv[3] = 1u;
+    }
+
+    uint16_t id = 0;
+    if (net_dns_a(srv, s, out, 2000u, &id, 53u) != 0)
+        return -1;
+    uart_printf("%s is %u.%u.%u.%u (dns %u.%u.%u.%u)\r\n", s,
+                out[0], out[1], out[2], out[3],
+                srv[0], srv[1], srv[2], srv[3]);
+    return 0;
+}
+
 int cmd_ping(int argc, char **argv)
 {
     uint8_t ip[4];
-    if (argc < 2 || parse_ip(argv[1], ip) != 0) {
-        uart_puts("usage: ping a.b.c.d [count]\r\n");
+    if (argc < 2 || parse_host(argv[1], ip) != 0) {
+        uart_puts("usage: ping host [count]\r\n");
         return 1;
     }
 
@@ -351,8 +388,8 @@ int cmd_ping(int argc, char **argv)
 int cmd_tcping(int argc, char **argv)
 {
     uint8_t ip[4];
-    if (argc < 3 || parse_ip(argv[1], ip) != 0) {
-        uart_puts("usage: tcping a.b.c.d port [count]\r\n");
+    if (argc < 3 || parse_host(argv[1], ip) != 0) {
+        uart_puts("usage: tcping host port [count]\r\n");
         return 1;
     }
 
@@ -534,59 +571,33 @@ int cmd_lldp(int argc, char **argv)
         return 0;
     }
 
-    uint32_t off = 14u;
-    unsigned vlan = 0;
-    if (len >= 18 && f[12] == 0x81u && f[13] == 0x00u) {
-        vlan = ((unsigned)(f[14] & 0x0Fu) << 8) | f[15];
-        off = 18u;
+    struct net_lldp_info info;
+    if (net_lldp_parse(f, (uint32_t)len, &info) != 0) {
+        uart_puts("lldp: malformed LLDPDU\r\n");
+        return 1;
     }
     uart_printf("lldp: %u B from %02x:%02x:%02x:%02x:%02x:%02x",
                 (unsigned)len, f[6], f[7], f[8], f[9], f[10], f[11]);
-    if (vlan)
-        uart_printf(", vlan %u", vlan);
+    if (info.vlan)
+        uart_printf(", vlan %u", info.vlan);
     uart_puts("\r\n");
 
-    unsigned ttl = 0;
-    while (off + 2u <= (uint32_t)len) {
-        unsigned h = ((unsigned)f[off] << 8) | f[off + 1u];
-        unsigned t = h >> 9;
-        unsigned tl = h & 0x1FFu;
-        off += 2u;
-        if (t == 0u || off + tl > (uint32_t)len)
-            break;
-        const uint8_t *v = f + off;
-
-        switch (t) {
-        case 1:
-            lldp_print_id("chassis", v, tl);
-            break;
-        case 2:
-            lldp_print_id("port", v, tl);
-            break;
-        case 3:
-            if (tl >= 2u)
-                ttl = ((unsigned)v[0] << 8) | v[1];
-            break;
-        case 4:
-            lldp_print_text("port desc", v, tl);
-            break;
-        case 5:
-            lldp_print_text("system", v, tl);
-            break;
-        case 6:
-            lldp_print_text("system desc", v, tl);
-            break;
-        case 8:
-            if (tl >= 6u && v[0] == 5u && v[1] == 1u)
-                uart_printf("  mgmt: %u.%u.%u.%u\r\n", v[2], v[3], v[4], v[5]);
-            break;
-        default:
-            break;
-        }
-        off += tl;
-    }
-    if (ttl)
-        uart_printf("  ttl: %u s\r\n", ttl);
+    if (info.chassis)
+        lldp_print_id("chassis", info.chassis, info.chassis_len);
+    if (info.port)
+        lldp_print_id("port", info.port, info.port_len);
+    if (info.ttl)
+        uart_printf("  ttl: %u s\r\n", info.ttl);
+    if (info.port_desc)
+        lldp_print_text("port desc", info.port_desc, info.port_desc_len);
+    if (info.system)
+        lldp_print_text("system", info.system, info.system_len);
+    if (info.sys_desc)
+        lldp_print_text("system desc", info.sys_desc, info.sys_desc_len);
+    if (info.mgmt && info.mgmt_len >= 6u && info.mgmt[0] == 5u &&
+        info.mgmt[1] == 1u)
+        uart_printf("  mgmt: %u.%u.%u.%u\r\n",
+                    info.mgmt[2], info.mgmt[3], info.mgmt[4], info.mgmt[5]);
     return 0;
 }
 
@@ -949,8 +960,8 @@ int cmd_tcpecho(int argc, char **argv)
     uint8_t ip[4];
     static char text[1024];
 
-    if (argc < 3 || parse_ip(argv[1], ip) != 0) {
-        uart_puts("usage: tcpecho a.b.c.d port [text...]\r\n"
+    if (argc < 3 || parse_host(argv[1], ip) != 0) {
+        uart_puts("usage: tcpecho host port [text...]\r\n"
                   "       no text: sends \"hello from f767-console\"\r\n");
         return 1;
     }
@@ -1020,8 +1031,8 @@ int cmd_httpget(int argc, char **argv)
 {
     uint8_t ip[4];
 
-    if (argc < 2 || parse_ip(argv[1], ip) != 0) {
-        uart_puts("usage: httpget a.b.c.d [port] [path]\r\n"
+    if (argc < 2 || parse_host(argv[1], ip) != 0) {
+        uart_puts("usage: httpget host [port] [path]\r\n"
                   "       port defaults to 80, path to /\r\n");
         return 1;
     }
@@ -1484,8 +1495,8 @@ int cmd_httppost(int argc, char **argv)
     uint8_t ip[4];
     static char text[512];
 
-    if (argc < 3 || parse_ip(argv[1], ip) != 0) {
-        uart_puts("usage: httppost a.b.c.d [port] path [text...]\r\n");
+    if (argc < 3 || parse_host(argv[1], ip) != 0) {
+        uart_puts("usage: httppost host [port] path [text...]\r\n");
         return 1;
     }
     unsigned port = 80;
@@ -1506,7 +1517,7 @@ int cmd_httppost(int argc, char **argv)
         return 1;
     }
     if (path_i >= argc) {
-        uart_puts("usage: httppost a.b.c.d [port] path [text...]\r\n");
+        uart_puts("usage: httppost host [port] path [text...]\r\n");
         return 1;
     }
     const char *path = argv[path_i];
@@ -1565,8 +1576,8 @@ int cmd_httppost(int argc, char **argv)
 int cmd_traceroute(int argc, char **argv)
 {
     uint8_t dst[4];
-    if (argc < 2 || parse_ip(argv[1], dst) != 0) {
-        uart_puts("usage: traceroute a.b.c.d [max hops]\r\n");
+    if (argc < 2 || parse_host(argv[1], dst) != 0) {
+        uart_puts("usage: traceroute host [max hops]\r\n");
         return 1;
     }
     unsigned max = (argc >= 3) ? decarg(argv[2]) : 30u;

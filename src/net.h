@@ -43,6 +43,25 @@ uint32_t net_udp_listen(uint16_t port, uint32_t duration_ms,
  * whole frame into buf; returns its length, 0 if none arrived. */
 int net_lldp_wait(uint32_t duration_ms, uint8_t *buf, uint32_t maxlen);
 
+/* Parsed LLDPDU TLVs; pointers point into the frame buffer. */
+struct net_lldp_info {
+    unsigned vlan;
+    const uint8_t *chassis;    unsigned chassis_len;
+    const uint8_t *port;       unsigned port_len;
+    const uint8_t *port_desc;  unsigned port_desc_len;
+    const uint8_t *system;     unsigned system_len;
+    const uint8_t *sys_desc;   unsigned sys_desc_len;
+    const uint8_t *mgmt;       unsigned mgmt_len;
+    unsigned ttl;
+    unsigned tlvs;
+    int end_seen;
+};
+/* Parse a frame as returned by net_lldp_wait: checks the ethertype
+ * (direct or behind one 802.1Q tag) and walks the TLVs until the end TLV.
+ * Returns 0 for a complete LLDPDU, -1 if truncated or malformed. */
+int net_lldp_parse(const uint8_t *frame, uint32_t len,
+                   struct net_lldp_info *out);
+
 /* ARP scan: request count consecutive addresses from first, then collect
  * replies for wait_ms. Fills out[] with at most max hosts, returns count. */
 struct net_arp_entry {
@@ -89,7 +108,7 @@ struct net_dhcp_lease {
 int net_dhcp(struct net_dhcp_lease *lease, uint32_t timeout_ms);
 
 /* Minimal active-open TCP client: one connection at a time, 512-byte
- * segments, stop-and-wait (one unacknowledged segment), local port 5303.
+ * segments, stop-and-wait (one unacknowledged segment), local ports from 5303.
  * The peer's source MAC is learned once in net_tcp_open. */
 typedef void (*net_tcp_sink)(const uint8_t *data, uint32_t len, void *ctx);
 

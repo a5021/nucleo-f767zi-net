@@ -22,6 +22,7 @@ static const uint8_t server_ip[4] = { 192, 168, 1, 99 };
 static const uint8_t board_ip[4] = { 192, 168, 1, 50 };
 #define SRV_PORT 8080u
 #define CLI_PORT 5303u
+static uint16_t cli_sport = CLI_PORT;   /* from the client's latest SYN */
 
 void eth_get_mac(uint8_t out[6]) { memcpy(out, board_mac, 6); }
 int eth_tx_ready(void) { return 1; }
@@ -140,18 +141,18 @@ static void srv_respond(uint32_t cli_next)
     int first = 1;
     while (off < resp_len) {
         uint32_t n = resp_len - off > resp_chunk ? resp_chunk : resp_len - off;
-        queue_tcp(SRV_PORT, CLI_PORT, srv_seq, cli_next, 0x18 /* PSH|ACK */,
+        queue_tcp(SRV_PORT, cli_sport, srv_seq, cli_next, 0x18 /* PSH|ACK */,
                   resp + off, n);
         srv_seq += n;
         off += n;
         if (first && rst_after_first) {
-            queue_tcp(SRV_PORT, CLI_PORT, srv_seq, cli_next, 0x14 /* RST|ACK */, 0, 0);
+            queue_tcp(SRV_PORT, cli_sport, srv_seq, cli_next, 0x14 /* RST|ACK */, 0, 0);
             srv_fin_sent = 1;
             return;
         }
         first = 0;
     }
-    queue_tcp(SRV_PORT, CLI_PORT, srv_seq, cli_next, 0x11 /* FIN|ACK */, 0, 0);
+    queue_tcp(SRV_PORT, cli_sport, srv_seq, cli_next, 0x11 /* FIN|ACK */, 0, 0);
     srv_seq++;
     srv_fin_sent = 1;
 }
@@ -169,8 +170,9 @@ static void generate(void)
         return;
     const uint8_t *t = ip + 20;
     uint32_t tl = last_tx_len - 14 - 20;
-    if (get16(t) != CLI_PORT || get16(t + 2) != SRV_PORT)
+    if (get16(t + 2) != SRV_PORT)
         return;
+    cli_sport = get16(t);
     uint32_t seq = get32(t + 4);
     uint8_t flags = t[13];
     uint32_t thl = (uint32_t)(t[12] >> 4) * 4u;
@@ -182,18 +184,18 @@ static void generate(void)
         if (srv_mode == SRV_SILENT)
             return;
         if (srv_mode == SRV_REFUSE) {
-            queue_tcp(SRV_PORT, CLI_PORT, 0, seq + 1u, 0x14 /* RST|ACK */, 0, 0);
+            queue_tcp(SRV_PORT, cli_sport, 0, seq + 1u, 0x14 /* RST|ACK */, 0, 0);
             return;
         }
         srv_seq = 0x60000000u + (uint32_t)syn_count * 0x1000u + 1u;
-        queue_tcp(SRV_PORT, CLI_PORT, srv_seq - 1u, seq + 1u, 0x12 /* SYN|ACK */,
+        queue_tcp(SRV_PORT, cli_sport, srv_seq - 1u, seq + 1u, 0x12 /* SYN|ACK */,
                   0, 0);
         return;
     }
     if (flags & 0x04)                /* RST */
         return;
     if (flags & 0x01) {              /* FIN */
-        queue_tcp(SRV_PORT, CLI_PORT, srv_seq, 0, 0x10 /* ACK */, 0, 0);
+        queue_tcp(SRV_PORT, cli_sport, srv_seq, 0, 0x10 /* ACK */, 0, 0);
         return;
     }
     if (dlen) {
@@ -201,7 +203,7 @@ static void generate(void)
             memcpy(req_buf + req_len, data, dlen);
             req_len += dlen;
         }
-        queue_tcp(SRV_PORT, CLI_PORT, srv_seq, seq + dlen, 0x10 /* ACK */, 0, 0);
+        queue_tcp(SRV_PORT, cli_sport, srv_seq, seq + dlen, 0x10 /* ACK */, 0, 0);
         if (!responded && req_complete()) {
             responded = 1;
             srv_respond(seq + dlen);
