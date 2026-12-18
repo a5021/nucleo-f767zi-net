@@ -1368,6 +1368,200 @@ int cmd_anprobe(int argc, char **argv)
     return 0;
 }
 
+int cmd_udpsend(int argc, char **argv)
+{
+    uint8_t ip[4];
+    static char text[1024];
+
+    if (argc < 4 || parse_ip(argv[1], ip) != 0) {
+        uart_puts("usage: udpsend a.b.c.d port text...\r\n");
+        return 1;
+    }
+    unsigned port = decarg(argv[2]);
+    if (port == 0 || port > 65535u) {
+        uart_puts("udpsend: bad port\r\n");
+        return 1;
+    }
+    uint32_t n = 0;
+    for (int a = 3; a < argc; a++) {
+        const char *w = argv[a];
+        uint32_t wl = 0;
+        while (w[wl])
+            wl++;
+        if (n + wl + 2u > sizeof text) {
+            uart_puts("udpsend: text too long (1023 bytes max)\r\n");
+            return 1;
+        }
+        if (a > 3)
+            text[n++] = ' ';
+        for (uint32_t i = 0; i < wl; i++)
+            text[n++] = w[i];
+    }
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)
+        eth_link_task();
+    t0 = g_ms;
+    if (net_udp_send(ip, 5304u, (uint16_t)port, text, n) != 0) {
+        uart_printf("udpsend: send failed (no ARP for %u.%u.%u.%u?)\r\n",
+                    ip[0], ip[1], ip[2], ip[3]);
+        return 1;
+    }
+    uart_printf("udpsend: %u bytes to %u.%u.%u.%u:%u, %u ms\r\n",
+                (unsigned)n, ip[0], ip[1], ip[2], ip[3], port,
+                (unsigned)(g_ms - t0));
+    return 0;
+}
+
+struct udpl_ctx {
+    unsigned count;
+};
+
+static void udpl_sink(const uint8_t src[4], uint16_t sport,
+                      const uint8_t *data, uint32_t len, void *v)
+{
+    struct udpl_ctx *s = (struct udpl_ctx *)v;
+    uart_printf("  udp %u.%u.%u.%u:%u -> %u bytes: ",
+                src[0], src[1], src[2], src[3], sport, (unsigned)len);
+    uint32_t lim = len > 200u ? 200u : len;
+    for (uint32_t i = 0; i < lim; i++) {
+        uint8_t c = data[i];
+        uart_putc((c >= 32u && c < 127u) ? (char)c : '.');
+    }
+    if (len > lim)
+        uart_puts("...");
+    uart_puts("\r\n");
+    s->count++;
+}
+
+int cmd_udplisten(int argc, char **argv)
+{
+    unsigned port = (argc >= 2) ? decarg(argv[1]) : 5001u;
+    unsigned secs = (argc >= 3) ? decarg(argv[2]) : 5u;
+    if (port == 0 || port > 65535u)
+        port = 5001u;
+    if (secs < 1u || secs > 300u)
+        secs = 5u;
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)
+        eth_link_task();
+
+    struct udpl_ctx ctx = { 0 };
+    uart_printf("udplisten: port %u for %u s\r\n", port, secs);
+    (void)net_udp_listen((uint16_t)port, secs * 1000u, udpl_sink, &ctx);
+    uart_printf("udplisten: %u datagrams\r\n", ctx.count);
+    return 0;
+}
+
+int cmd_tcpserve(int argc, char **argv)
+{
+    unsigned port = (argc >= 2) ? decarg(argv[1]) : 5000u;
+    unsigned secs = (argc >= 3) ? decarg(argv[2]) : 15u;
+    if (port == 0 || port > 65535u)
+        port = 5000u;
+    if (secs < 1u || secs > 120u)
+        secs = 15u;
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)
+        eth_link_task();
+
+    uint32_t bytes = 0;
+    uart_printf("tcpserve: echo on port %u, waiting up to %u s\r\n", port, secs);
+    int n = net_tcp_echo_srv((uint16_t)port, secs * 1000u, 0, 0, &bytes);
+    if (n <= 0) {
+        uart_puts("tcpserve: no connection\r\n");
+        return 1;
+    }
+    uart_printf("tcpserve: served %d connection, %u bytes echoed\r\n",
+                n, (unsigned)bytes);
+    return 0;
+}
+
+int cmd_httppost(int argc, char **argv)
+{
+    uint8_t ip[4];
+    static char text[512];
+
+    if (argc < 3 || parse_ip(argv[1], ip) != 0) {
+        uart_puts("usage: httppost a.b.c.d [port] path [text...]\r\n");
+        return 1;
+    }
+    unsigned port = 80;
+    int path_i = 2;
+    if (argc >= 3) {
+        const char *p = argv[2];
+        int digits = *p != 0;
+        for (const char *q = p; *q; q++)
+            if (*q < '0' || *q > '9')
+                digits = 0;
+        if (digits) {
+            port = decarg(p);
+            path_i = 3;
+        }
+    }
+    if (port == 0 || port > 65535u) {
+        uart_puts("httppost: bad port\r\n");
+        return 1;
+    }
+    if (path_i >= argc) {
+        uart_puts("usage: httppost a.b.c.d [port] path [text...]\r\n");
+        return 1;
+    }
+    const char *path = argv[path_i];
+
+    uint32_t n = 0;
+    for (int a = path_i + 1; a < argc; a++) {
+        const char *w = argv[a];
+        uint32_t wl = 0;
+        while (w[wl])
+            wl++;
+        if (n + wl + 2u > sizeof text) {
+            uart_puts("httppost: text too long (511 bytes max)\r\n");
+            return 1;
+        }
+        if (a > path_i + 1)
+            text[n++] = ' ';
+        for (uint32_t i = 0; i < wl; i++)
+            text[n++] = w[i];
+    }
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)
+        eth_link_task();
+
+    struct tftp_sink s = { 0, 2166136261u };
+    uint32_t bytes = 0;
+    unsigned status = 0;
+    int rc = net_http_post(ip, (uint16_t)port, path, text, n, tftp_print, &s,
+                           &bytes, &status, 2000u);
+    if (rc == 0) {
+        uart_printf("\r\nhttppost: status %u, %u bytes, fnv1a %08x, %u ms\r\n",
+                    status, (unsigned)bytes, (unsigned)s.hash,
+                    (unsigned)(g_ms - t0));
+        return 0;
+    }
+    if (rc == 1) {
+        uart_printf("\r\nhttppost: %u.%u.%u.%u:%u refused (RST)\r\n",
+                    ip[0], ip[1], ip[2], ip[3], port);
+        return 1;
+    }
+    if (rc == 2) {
+        uart_printf("\r\nhttppost: connection reset or cut after %u bytes\r\n",
+                    (unsigned)bytes);
+        return 1;
+    }
+    if (rc == -1) {
+        uart_printf("httppost: no answer from %u.%u.%u.%u:%u\r\n",
+                    ip[0], ip[1], ip[2], ip[3], port);
+        return 1;
+    }
+    uart_puts("httppost: bad path (must start with /, no spaces, 200 max) "
+              "or body too long\r\n");
+    return 1;
+}
+
 int cmd_traceroute(int argc, char **argv)
 {
     uint8_t dst[4];

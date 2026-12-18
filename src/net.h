@@ -32,6 +32,13 @@ int net_udp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
 uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
                        uint32_t *frames, uint32_t *bytes);
 
+/* Listen for UDP datagrams to a local port for duration_ms (answers ARP
+ * and ICMP echo meanwhile); each datagram goes to sink. Returns count. */
+typedef void (*net_udp_sink)(const uint8_t src[4], uint16_t sport,
+                             const uint8_t *data, uint32_t len, void *ctx);
+uint32_t net_udp_listen(uint16_t port, uint32_t duration_ms,
+                        net_udp_sink sink, void *ctx);
+
 /* Wait up to duration_ms for an LLDP frame (VLAN tag allowed). Copies the
  * whole frame into buf; returns its length, 0 if none arrived. */
 int net_lldp_wait(uint32_t duration_ms, uint8_t *buf, uint32_t maxlen);
@@ -119,6 +126,11 @@ void net_tcp_close(struct net_tcp *c, uint32_t timeout_ms);
  * -1 = timeout. Needed when the length is not known in advance. */
 int net_tcp_recv_all(struct net_tcp *c, net_tcp_sink sink, void *ctx,
                      uint32_t timeout_ms);
+/* Minimal passive TCP echo server: listens on port for up to duration_ms,
+ * serves one connection (echoes what it receives, closes on FIN).
+ * Returns 1 when a connection was served, 0 otherwise. */
+int net_tcp_echo_srv(uint16_t port, uint32_t duration_ms,
+                     net_tcp_sink sink, void *ctx, uint32_t *bytes_out);
 
 /* One-shot echo round-trip: open, send payload, read len bytes back into
  * sink, close. 0 = full echo, 1 = refused, 2 = short echo / closed,
@@ -136,6 +148,11 @@ int net_tcpecho(const uint8_t server[4], uint16_t port,
 int net_http_get(const uint8_t server[4], uint16_t port, const char *path,
                  net_tcp_sink sink, void *ctx, uint32_t *bytes_out,
                  unsigned *status_out, uint32_t timeout_ms);
+/* HTTP/1.0 POST of a text body (at most 512 bytes); response as for GET. */
+int net_http_post(const uint8_t server[4], uint16_t port, const char *path,
+                  const void *body, uint32_t blen, net_tcp_sink sink,
+                  void *ctx, uint32_t *bytes_out, unsigned *status_out,
+                  uint32_t timeout_ms);
 
 /* TFTP (RFC 1350, octet mode, 512-byte blocks, no options).
  * get: sink() receives each DATA payload in order, ctx passed through.

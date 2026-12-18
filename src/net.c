@@ -457,9 +457,10 @@ static uint16_t tcp_csum(const uint8_t *tcp, uint32_t len,
     return fold(sum16(tcp, len, sum16(ph, 12u, 0)));
 }
 
-static int tcp_seg(const uint8_t ip[4], uint16_t sport, uint16_t dport,
-                   uint32_t seq, uint32_t ack, uint8_t flags,
-                   const void *payload, uint32_t len)
+static int tcp_seg_raw(const uint8_t dmac[6], const uint8_t ip[4],
+                       uint16_t sport, uint16_t dport, uint32_t seq,
+                       uint32_t ack, uint8_t flags, const void *payload,
+                       uint32_t len)
 {
     const uint32_t iplen = 20u + 20u + len;
     uint8_t *f = tx_frame;
@@ -468,7 +469,7 @@ static int tcp_seg(const uint8_t ip[4], uint16_t sport, uint16_t dport,
         return -1;
 
     for (int i = 0; i < 6; i++) {
-        f[i] = peer_mac[i];
+        f[i] = dmac[i];
         f[6 + i] = my_mac[i];
     }
     wr16(f + 12, 0x0800);
@@ -502,6 +503,14 @@ static int tcp_seg(const uint8_t ip[4], uint16_t sport, uint16_t dport,
     wr16(t + 16, tcp_csum(t, 20u + len, my_ip, ip));
 
     return eth_send(f, ETH_HDR + iplen);
+}
+
+static int tcp_seg(const uint8_t ip[4], uint16_t sport, uint16_t dport,
+                   uint32_t seq, uint32_t ack, uint8_t flags,
+                   const void *payload, uint32_t len)
+{
+    return tcp_seg_raw(peer_mac, ip, sport, dport, seq, ack, flags,
+                       payload, len);
 }
 
 static int tcp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
@@ -878,6 +887,140 @@ int net_tcp_recv_all(struct net_tcp *c, net_tcp_sink sink, void *ctx,
     }
 }
 
+/* Minimal passive TCP echo server: listens on port for up to duration_ms,
+ * takes one connection, delivers received data to sink, echoes it back
+ * and closes on FIN. Returns 1 when a connection was served, 0 otherwise;
+ * *bytes_out gets the echoed byte count. */
+int net_tcp_echo_srv(uint16_t port, uint32_t duration_ms,
+                     net_tcp_sink sink, void *ctx, uint32_t *bytes_out)
+{
+    static uint8_t last[TCP_MSS];
+    uint32_t t0 = g_ms;
+    unsigned conns = 0;
+    uint32_t total = 0;
+    uint8_t pip[4] = { 0, 0, 0, 0 };
+    uint8_t pmac[6] = { 0, 0, 0, 0, 0, 0 };
+    uint16_t pport = 0;
+    uint32_t srv_seq = 0, cli_next = 0;
+    int have_conn = 0, have_last = 0;
+    uint32_t last_len = 0, last_seq = 0;
+
+    while (conns == 0u && g_ms - t0 < duration_ms) {
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len < (int)ETH_HDR) {
+            eth_link_task();
+            continue;
+        }
+        uint16_t et = rd16(rx_frame + 12);
+        if (et == 0x0806u) {
+            const uint8_t *a = rx_frame + ETH_HDR;
+            if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                ip_eq(&a[24], my_ip)) {
+                n_arp++;
+                answer_arp(rx_frame);
+            }
+            continue;
+        }
+        if (et != 0x0800u)
+            continue;
+
+        const uint8_t *r = rx_frame + ETH_HDR;
+        uint32_t ihl = (uint32_t)(r[0] & 0x0Fu) * 4u;
+        uint32_t l4 = ip_payload_len(r, (uint32_t)len - ETH_HDR);
+        if (ihl < 20u || l4 < 8u || !ip_eq(&r[16], my_ip))
+            continue;
+        if (r[9] == 1u && r[ihl] == 8u) {
+            n_icmp++;
+            answer_icmp(rx_frame, (uint32_t)len);
+            continue;
+        }
+        if (r[9] != 6u || l4 < 20u)
+            continue;
+
+        const uint8_t *t = r + ihl;
+        if (rd16(t + 2) != port)
+            continue;
+        uint32_t thl = (uint32_t)(t[12] >> 4) * 4u;
+        if (thl < 20u || l4 < thl)
+            continue;
+        const uint8_t *data = t + thl;
+        uint32_t dlen = l4 - thl;
+        uint8_t flags = t[13];
+        uint32_t seq = rd32(t + 4);
+        uint16_t from = rd16(t);
+
+        if (flags & TCP_RST) {
+            have_conn = 0;
+            continue;
+        }
+        if (flags & TCP_SYN) {
+            if (!have_conn) {
+                ip_cpy(pip, &r[12]);
+                for (int i = 0; i < 6; i++)
+                    pmac[i] = rx_frame[6 + i];
+                pport = from;
+                srv_seq = 0x30000000u + g_ms;
+                cli_next = seq + 1u;
+                have_conn = 1;
+                have_last = 0;
+                tcp_seg_raw(pmac, pip, port, pport, srv_seq, cli_next,
+                            TCP_SYN | TCP_ACK, 0, 0);
+                srv_seq++;
+            }
+            continue;
+        }
+        if (!have_conn || !ip_eq(&r[12], pip) || from != pport)
+            continue;
+
+        if (flags & TCP_FIN) {
+            if (seq == cli_next)
+                cli_next += dlen + 1u;
+            else if (seq + dlen == cli_next)
+                cli_next += 1u;
+            tcp_seg_raw(pmac, pip, port, pport, srv_seq, cli_next,
+                        TCP_ACK, 0, 0);
+            tcp_seg_raw(pmac, pip, port, pport, srv_seq, cli_next,
+                        TCP_FIN | TCP_ACK, 0, 0);
+            srv_seq++;
+            have_conn = 0;
+            conns++;
+            continue;
+        }
+        if (dlen) {
+            if (seq == cli_next) {
+                if (sink)
+                    sink(data, dlen, ctx);
+                total += dlen;
+                cli_next += dlen;
+                uint32_t off = 0;
+                while (off < dlen) {
+                    uint32_t n = dlen - off > TCP_MSS ? TCP_MSS : dlen - off;
+                    last_seq = srv_seq;
+                    last_len = n;
+                    if (n <= sizeof last)
+                        memcpy(last, data + off, n);
+                    have_last = 1;
+                    tcp_seg_raw(pmac, pip, port, pport, srv_seq, cli_next,
+                                TCP_PSH | TCP_ACK, data + off, n);
+                    srv_seq += n;
+                    off += n;
+                }
+            } else {
+                tcp_seg_raw(pmac, pip, port, pport, srv_seq, cli_next,
+                            TCP_ACK, 0, 0);
+            }
+            continue;
+        }
+        if (have_last && (int32_t)(rd32(t + 8) - srv_seq) < 0)
+            tcp_seg_raw(pmac, pip, port, pport, last_seq, cli_next,
+                        TCP_PSH | TCP_ACK, last, last_len);
+    }
+    if (bytes_out)
+        *bytes_out = total;
+    return (int)conns;
+}
+
 /* Simplified HTTP/1.0 GET: the connection is closed by the server after
  * the response, so the body is read until FIN. */
 struct http_sink_ctx {
@@ -907,35 +1050,11 @@ static void http_sink(const uint8_t *d, uint32_t n, void *v)
         h->sink(d, n, h->ctx);
 }
 
-int net_http_get(const uint8_t server[4], uint16_t port, const char *path,
-                 net_tcp_sink sink, void *ctx, uint32_t *bytes_out,
-                 unsigned *status_out, uint32_t timeout_ms)
+static int http_exchange(const uint8_t server[4], uint16_t port,
+                         const char *req, uint32_t rn, net_tcp_sink sink,
+                         void *ctx, uint32_t *bytes_out,
+                         unsigned *status_out, uint32_t timeout_ms)
 {
-    char req[320];
-    char host[24];
-
-    if (!path || path[0] != '/')
-        return -3;
-    for (const char *p = path; *p; p++)
-        if ((uint8_t)*p <= 0x20u || (uint8_t)*p >= 0x7Fu)
-            return -3;
-    if (strlen(path) > 200u)
-        return -3;
-
-    if (port == 80u)
-        snprintf(host, sizeof host, "%u.%u.%u.%u",
-                 server[0], server[1], server[2], server[3]);
-    else
-        snprintf(host, sizeof host, "%u.%u.%u.%u:%u",
-                 server[0], server[1], server[2], server[3], port);
-
-    int rn = snprintf(req, sizeof req,
-                      "GET %s HTTP/1.0\r\nHost: %s\r\n"
-                      "User-Agent: f767-console\r\nConnection: close\r\n\r\n",
-                      path, host);
-    if (rn <= 0 || (uint32_t)rn >= sizeof req)
-        return -3;
-
     struct http_sink_ctx hc;
     hc.sink = sink;
     hc.ctx = ctx;
@@ -947,7 +1066,7 @@ int net_http_get(const uint8_t server[4], uint16_t port, const char *path,
     if (rc != 0)
         return rc;                     /* 1 = refused, -1 = no answer */
 
-    int sr = net_tcp_send(&c, http_sink, &hc, req, (uint32_t)rn, timeout_ms);
+    int sr = net_tcp_send(&c, http_sink, &hc, req, rn, timeout_ms);
     int rr = 0;
     if (sr == 0)
         rr = net_tcp_recv_all(&c, http_sink, &hc, timeout_ms);
@@ -965,6 +1084,72 @@ int net_http_get(const uint8_t server[4], uint16_t port, const char *path,
     if (rr == 2)
         return 2;
     return -1;
+}
+
+static int http_path_ok(const char *path)
+{
+    if (!path || path[0] != '/')
+        return 0;
+    for (const char *p = path; *p; p++)
+        if ((uint8_t)*p <= 0x20u || (uint8_t)*p >= 0x7Fu)
+            return 0;
+    return strlen(path) <= 200u;
+}
+
+static void http_host(char *host, uint32_t cap, const uint8_t server[4],
+                      uint16_t port)
+{
+    if (port == 80u)
+        snprintf(host, cap, "%u.%u.%u.%u",
+                 server[0], server[1], server[2], server[3]);
+    else
+        snprintf(host, cap, "%u.%u.%u.%u:%u",
+                 server[0], server[1], server[2], server[3], port);
+}
+
+int net_http_get(const uint8_t server[4], uint16_t port, const char *path,
+                 net_tcp_sink sink, void *ctx, uint32_t *bytes_out,
+                 unsigned *status_out, uint32_t timeout_ms)
+{
+    char req[320];
+    char host[24];
+
+    if (!http_path_ok(path))
+        return -3;
+    http_host(host, sizeof host, server, port);
+    int rn = snprintf(req, sizeof req,
+                      "GET %s HTTP/1.0\r\nHost: %s\r\n"
+                      "User-Agent: f767-console\r\nConnection: close\r\n\r\n",
+                      path, host);
+    if (rn <= 0 || (uint32_t)rn >= sizeof req)
+        return -3;
+    return http_exchange(server, port, req, (uint32_t)rn, sink, ctx,
+                         bytes_out, status_out, timeout_ms);
+}
+
+int net_http_post(const uint8_t server[4], uint16_t port, const char *path,
+                  const void *body, uint32_t blen, net_tcp_sink sink,
+                  void *ctx, uint32_t *bytes_out, unsigned *status_out,
+                  uint32_t timeout_ms)
+{
+    char req[1024];
+    char host[24];
+
+    if (!http_path_ok(path) || blen > 512u || (blen && !body))
+        return -3;
+    http_host(host, sizeof host, server, port);
+    int rn = snprintf(req, sizeof req,
+                      "POST %s HTTP/1.0\r\nHost: %s\r\n"
+                      "User-Agent: f767-console\r\n"
+                      "Content-Type: text/plain\r\n"
+                      "Content-Length: %u\r\nConnection: close\r\n\r\n",
+                      path, host, (unsigned)blen);
+    if (rn <= 0 || (uint32_t)rn + blen >= sizeof req)
+        return -3;
+    if (blen)
+        memcpy(req + rn, body, blen);
+    return http_exchange(server, port, req, (uint32_t)rn + blen, sink, ctx,
+                         bytes_out, status_out, timeout_ms);
 }
 
 /* ---- UDP throughput test ------------------------------------------- */
@@ -1102,6 +1287,52 @@ uint32_t net_udp_count(uint16_t port, uint32_t duration_ms,
     if (frames) *frames = nf;
     if (bytes) *bytes = nb;
     return g_ms - t0;
+}
+
+uint32_t net_udp_listen(uint16_t port, uint32_t duration_ms,
+                        net_udp_sink sink, void *ctx)
+{
+    uint32_t count = 0, t0 = g_ms;
+
+    while (g_ms - t0 < duration_ms) {
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len < (int)ETH_HDR) {
+            eth_link_task();
+            continue;
+        }
+        uint16_t type = rd16(rx_frame + 12);
+        if (type == 0x0806u) {
+            const uint8_t *a = rx_frame + ETH_HDR;
+            if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                ip_eq(&a[24], my_ip)) {
+                n_arp++;
+                answer_arp(rx_frame);
+            }
+            continue;
+        }
+        if (type != 0x0800u)
+            continue;
+        const uint8_t *ip = rx_frame + ETH_HDR;
+        uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+        uint32_t l4 = ip_payload_len(ip, (uint32_t)len - ETH_HDR);
+        if (ihl < 20u || l4 < 8u || !ip_eq(&ip[16], my_ip))
+            continue;
+        if (ip[9] == 1u && ip[ihl] == 8u) {
+            n_icmp++;
+            answer_icmp(rx_frame, (uint32_t)len);
+            continue;
+        }
+        if (ip[9] != 17u)
+            continue;
+        const uint8_t *u = ip + ihl;
+        if (rd16(u + 2) != port)
+            continue;
+        if (sink)
+            sink(&ip[12], rd16(u), u + 8u, l4 - 8u, ctx);
+        count++;
+    }
+    return count;
 }
 
 /* ---- LLDP sniff ----------------------------------------------------- */

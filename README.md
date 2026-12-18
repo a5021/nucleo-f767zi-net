@@ -57,6 +57,10 @@ Network commands:
 | `tftp get ip file [port]` / `tftp put ip file text...` | TFTP client (RFC 1350, octet): get prints the file plus an FNV-1a hash, put uploads the argument text |
 | `tcpecho ip port [text...]` | one TCP connection to an echo server: send text, print the echo, load with 512-byte segments |
 | `httpget ip [port] [path]` | HTTP/1.0 GET, prints headers and body, reports the status code, size and FNV-1a |
+| `httppost ip [port] path [text...]` | HTTP/1.0 POST with a text body (up to 511 bytes), response as for GET |
+| `udpsend ip port text...` | send one UDP datagram (local port 5304) |
+| `udplisten [port] [secs]` | print incoming UDP datagrams on a port (default 5001, 5 s) |
+| `tcpserve [port] [secs]` | passive TCP echo server, accepts one connection (default 5000, 15 s) |
 | `phyerr [secs]` | PHY/MAC error counters: link duty, MMC rx CRC/alignment, symbol errors |
 | `linkmon [secs]` | per-second link/energy duty, edges, up/down runs, reg 31 and BCR |
 | `loopback [mac\|phy\|off] [count]` | internal loopback, compare returned frames byte for byte |
