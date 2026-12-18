@@ -348,11 +348,15 @@ static uint16_t tcp_csum(const uint8_t *tcp, uint32_t len,
     return fold(sum16(tcp, len, sum16(ph, 12u, 0)));
 }
 
-static int tcp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
-                    uint32_t seq, uint32_t ack, uint8_t flags)
+static int tcp_seg(const uint8_t ip[4], uint16_t sport, uint16_t dport,
+                   uint32_t seq, uint32_t ack, uint8_t flags,
+                   const void *payload, uint32_t len)
 {
-    const uint32_t iplen = 20u + 20u;
+    const uint32_t iplen = 20u + 20u + len;
     uint8_t *f = tx_frame;
+
+    if (ETH_HDR + iplen > FRAME_MAX)
+        return -1;
 
     for (int i = 0; i < 6; i++) {
         f[i] = peer_mac[i];
@@ -384,9 +388,17 @@ static int tcp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
     wr16(t + 14, 4096u);          /* window */
     wr16(t + 16, 0);
     wr16(t + 18, 0);
-    wr16(t + 16, tcp_csum(t, 20u, my_ip, ip));
+    if (len)
+        memcpy(t + 20u, payload, len);
+    wr16(t + 16, tcp_csum(t, 20u + len, my_ip, ip));
 
     return eth_send(f, ETH_HDR + iplen);
+}
+
+static int tcp_send(const uint8_t ip[4], uint16_t sport, uint16_t dport,
+                    uint32_t seq, uint32_t ack, uint8_t flags)
+{
+    return tcp_seg(ip, sport, dport, seq, ack, flags, 0, 0);
 }
 
 int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms,
@@ -435,6 +447,287 @@ int net_tcping(const uint8_t ip[4], uint16_t port, uint32_t timeout_ms,
             return 0;
         }
     }
+}
+
+/* ---- TCP client: active open, data, close --------------------------- */
+
+#define TCP_FIN 0x01u
+#define TCP_SYN 0x02u
+#define TCP_RST 0x04u
+#define TCP_PSH 0x08u
+#define TCP_ACK 0x10u
+#define TCP_MSS 512u
+#define TCP_LOCAL_PORT 5303u
+#define TCP_RETRIES 5u
+
+static void tcp_ack(struct net_tcp *c)
+{
+    tcp_seg(c->ip, c->sport, c->dport, c->seq, c->ack, TCP_ACK, 0, 0);
+}
+
+/* Wait for one segment of this connection until deadline and process it.
+ * In-order data goes to sink and is acknowledged; duplicate or out-of-order
+ * data is answered with a duplicate ACK. Returns 1 if a segment was
+ * processed, 0 on timeout and -1 when the peer sent RST. */
+static int tcp_pump(struct net_tcp *c, uint32_t deadline,
+                    net_tcp_sink sink, void *ctx)
+{
+    while ((int32_t)(deadline - g_ms) > 0) {
+        eth_link_task();
+        int len = eth_recv(rx_frame, FRAME_MAX);
+        if (len < (int)ETH_HDR)
+            continue;
+        uint16_t type = rd16(rx_frame + 12);
+
+        if (type == 0x0806u) {
+            const uint8_t *a = rx_frame + ETH_HDR;
+            if ((uint32_t)len >= ETH_HDR + 28u && rd16(a) == 1u &&
+                rd16(a + 2) == 0x0800u && rd16(a + 6) == 1u &&
+                ip_eq(&a[24], my_ip)) {
+                n_arp++;
+                answer_arp(rx_frame);
+            }
+            continue;
+        }
+        if (type != 0x0800u)
+            continue;
+
+        const uint8_t *r = rx_frame + ETH_HDR;
+        uint32_t ihl = (uint32_t)(r[0] & 0x0Fu) * 4u;
+        if (r[9] != 6u || ihl < 20u || (uint32_t)len < ETH_HDR + ihl + 20u)
+            continue;
+        if (!ip_eq(&r[12], c->ip) || !ip_eq(&r[16], my_ip))
+            continue;
+
+        const uint8_t *t = r + ihl;
+        if (rd16(t + 0) != c->dport || rd16(t + 2) != c->sport)
+            continue;
+        uint32_t thl = (uint32_t)(t[12] >> 4) * 4u;
+        if (thl < 20u || (uint32_t)len < ETH_HDR + ihl + thl)
+            continue;
+
+        const uint8_t *data = t + thl;
+        uint32_t dlen = (uint32_t)len - ETH_HDR - ihl - thl;
+        uint8_t flags = t[13];
+        uint32_t pseq = rd32(t + 4);
+        uint32_t pack = rd32(t + 8);
+
+        if (flags & TCP_RST) {
+            c->state = NET_TCP_RESET;
+            return -1;
+        }
+        if (flags & TCP_SYN) {
+            if (c->state == NET_TCP_SYN_SENT && (flags & TCP_ACK) &&
+                pack == c->seq + 1u) {
+                c->ack = pseq + 1u;
+                c->seq += 1u;          /* our SYN took one sequence */
+                c->snd_acked = c->seq;
+                c->snd_max = c->seq;
+                c->state = NET_TCP_OPEN;
+                tcp_ack(c);
+                return 1;
+            }
+            continue;
+        }
+        if (flags & TCP_ACK) {
+            if ((int32_t)(pack - c->snd_acked) > 0 &&
+                (int32_t)(pack - c->snd_max) <= 0)
+                c->snd_acked = pack;
+        }
+        if (c->state < NET_TCP_OPEN)
+            continue;
+
+        if (dlen || (flags & TCP_FIN)) {
+            if (pseq == c->ack) {
+                if (dlen) {
+                    if (sink)
+                        sink(data, dlen, ctx);
+                    c->rx_total += dlen;
+                    c->ack += dlen;
+                }
+                if (flags & TCP_FIN) {
+                    c->ack += 1u;
+                    c->state = NET_TCP_PEER_FIN;
+                }
+                tcp_ack(c);
+                return 1;
+            }
+            /* Duplicate (already delivered) or out of order: tell the peer
+               again what we expect. */
+            tcp_ack(c);
+            return 1;
+        }
+        return 1;                      /* pure ACK */
+    }
+    return 0;
+}
+
+int net_tcp_open(struct net_tcp *c, const uint8_t ip[4], uint16_t port,
+                 uint32_t timeout_ms)
+{
+    for (int i = 0; i < 4; i++)
+        c->ip[i] = ip[i];
+    c->sport = TCP_LOCAL_PORT;
+    c->dport = port;
+    c->seq = 0x20000000u + g_ms;
+    c->ack = 0;
+    c->snd_acked = c->seq;
+    c->snd_max = c->seq;
+    c->rx_total = 0;
+    c->state = NET_TCP_SYN_SENT;
+
+    if (peer_ready(ip, timeout_ms) != 0) {
+        c->state = NET_TCP_CLOSED;
+        return -1;
+    }
+
+    unsigned tries = 0;
+    for (;;) {
+        c->snd_max = c->seq + 1u;      /* the SYN takes one sequence */
+        if (tcp_seg(ip, c->sport, port, c->seq, 0, TCP_SYN, 0, 0) < 0)
+            return -1;
+        uint32_t deadline = g_ms + timeout_ms;
+        while ((int32_t)(deadline - g_ms) > 0 &&
+               c->state == NET_TCP_SYN_SENT)
+            tcp_pump(c, deadline, 0, 0);
+        if (c->state == NET_TCP_OPEN)
+            return 0;
+        if (c->state == NET_TCP_RESET)
+            return 1;                  /* RST: the port is closed */
+        if (++tries > TCP_RETRIES) {
+            c->state = NET_TCP_CLOSED;
+            return -1;
+        }
+    }
+}
+
+/* Send len bytes in 512-byte segments, one unacknowledged at a time. Data
+ * from the peer that arrives meanwhile is delivered to sink. 0 = acked,
+ * -1 = timeout, -2 = connection closed or reset. */
+int net_tcp_send(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                 const void *data, uint32_t len, uint32_t timeout_ms)
+{
+    const uint8_t *p = (const uint8_t *)data;
+
+    while (len) {
+        uint32_t chunk = len > TCP_MSS ? TCP_MSS : len;
+        uint32_t s0 = c->seq;
+        uint32_t need = s0 + chunk;
+        unsigned tries = 0;
+        int done = 0;
+
+        for (;;) {
+            c->snd_max = need;
+            if (tcp_seg(c->ip, c->sport, c->dport, s0, c->ack,
+                        TCP_ACK | TCP_PSH, p, chunk) < 0)
+                return -1;
+            uint32_t deadline = g_ms + timeout_ms;
+            while ((int32_t)(deadline - g_ms) > 0) {
+                if ((int32_t)(c->snd_acked - need) >= 0)
+                    break;
+                if (c->state == NET_TCP_RESET || c->state == NET_TCP_PEER_FIN)
+                    break;
+                tcp_pump(c, deadline, sink, ctx);
+            }
+            if ((int32_t)(c->snd_acked - need) >= 0) {
+                done = 1;
+                break;
+            }
+            if (c->state == NET_TCP_RESET || c->state == NET_TCP_PEER_FIN)
+                return -2;
+            if (++tries > TCP_RETRIES)
+                return -1;
+        }
+        if (!done)
+            return -1;
+        c->seq = need;
+        p += chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+
+/* Wait until rx_total reaches want, the peer closes or the timeout strikes.
+ * 0 = want reached, 1 = peer closed early (FIN), 2 = reset, -1 = timeout. */
+int net_tcp_recv(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                 uint32_t want, uint32_t timeout_ms)
+{
+    unsigned tries = 0;
+
+    while (c->rx_total < want) {
+        if (c->state == NET_TCP_PEER_FIN)
+            return 1;
+        if (c->state == NET_TCP_RESET)
+            return 2;
+        uint32_t deadline = g_ms + timeout_ms;
+        while ((int32_t)(deadline - g_ms) > 0) {
+            if (c->rx_total >= want || c->state != NET_TCP_OPEN)
+                break;
+            tcp_pump(c, deadline, sink, ctx);
+        }
+        if (c->rx_total >= want)
+            return 0;
+        if (c->state == NET_TCP_PEER_FIN)
+            return 1;
+        if (c->state == NET_TCP_RESET)
+            return 2;
+        if (++tries > TCP_RETRIES)
+            return -1;
+        tcp_ack(c);                    /* duplicate ACK: nudge the peer */
+    }
+    return 0;
+}
+
+void net_tcp_close(struct net_tcp *c, uint32_t timeout_ms)
+{
+    if (c->state == NET_TCP_OPEN) {
+        uint32_t s0 = c->seq;
+        c->snd_max = s0 + 1u;
+        tcp_seg(c->ip, c->sport, c->dport, s0, c->ack,
+                TCP_FIN | TCP_ACK, 0, 0);
+        c->seq = s0 + 1u;
+        uint32_t deadline = g_ms + timeout_ms;
+        while ((int32_t)(deadline - g_ms) > 0) {
+            if (c->snd_acked == c->seq && c->state == NET_TCP_PEER_FIN)
+                break;
+            if (c->state == NET_TCP_RESET)
+                break;
+            tcp_pump(c, deadline, 0, 0);
+        }
+    }
+    c->state = NET_TCP_CLOSED;
+}
+
+int net_tcpecho(const uint8_t server[4], uint16_t port,
+                const void *payload, uint32_t len, net_tcp_sink sink,
+                void *ctx, uint32_t *echoed_out, uint32_t timeout_ms)
+{
+    struct net_tcp c;
+
+    if (!payload || !len || len > 4096u)
+        return -3;
+    if (echoed_out)
+        *echoed_out = 0;
+
+    int rc = net_tcp_open(&c, server, port, timeout_ms);
+    if (rc != 0)
+        return rc;                     /* 1 = refused, -1 = no answer */
+
+    int sr = net_tcp_send(&c, sink, ctx, payload, len, timeout_ms);
+    int rr = 0;
+    if (sr == 0)
+        rr = net_tcp_recv(&c, sink, ctx, len, timeout_ms);
+    net_tcp_close(&c, timeout_ms);
+
+    if (echoed_out)
+        *echoed_out = c.rx_total;
+    if (sr != 0)
+        return sr == -2 ? 2 : -1;
+    if (c.rx_total >= len)
+        return 0;
+    if (rr == 1 || rr == 2)
+        return 2;                      /* closed or reset before the full echo */
+    return -1;
 }
 
 /* ---- UDP throughput test ------------------------------------------- */

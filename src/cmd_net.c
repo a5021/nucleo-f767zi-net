@@ -930,6 +930,79 @@ int cmd_tftp(int argc, char **argv)
     return 1;
 }
 
+/* TCP echo round-trip: send the text (or a default greeting) to an echo
+ * server, print what comes back and compare the length. The sink is the
+ * same printer/hash used by tftp get. */
+int cmd_tcpecho(int argc, char **argv)
+{
+    uint8_t ip[4];
+    static char text[1024];
+
+    if (argc < 3 || parse_ip(argv[1], ip) != 0) {
+        uart_puts("usage: tcpecho a.b.c.d port [text...]\r\n"
+                  "       no text: sends \"hello from f767-console\"\r\n");
+        return 1;
+    }
+    unsigned port = decarg(argv[2]);
+    if (port == 0 || port > 65535u) {
+        uart_puts("tcpecho: bad port\r\n");
+        return 1;
+    }
+
+    uint32_t n = 0;
+    for (int a = 3; a < argc; a++) {
+        const char *w = argv[a];
+        uint32_t wl = 0;
+        while (w[wl])
+            wl++;
+        if (n + wl + 2u > sizeof text) {
+            uart_puts("tcpecho: text too long (1023 bytes max)\r\n");
+            return 1;
+        }
+        if (a > 3)
+            text[n++] = ' ';
+        for (uint32_t i = 0; i < wl; i++)
+            text[n++] = w[i];
+    }
+    if (n == 0) {
+        const char *d = "hello from f767-console";
+        while (*d)
+            text[n++] = *d++;
+    }
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)   /* MAC off after reset */
+        eth_link_task();
+
+    struct tftp_sink s = { 0, 2166136261u };
+    uint32_t echoed = 0;
+    int rc = net_tcpecho(ip, (uint16_t)port, text, n, tftp_print, &s,
+                         &echoed, 2000u);
+    if (rc == 0) {
+        uart_printf("\r\ntcpecho: %u/%u bytes echoed, fnv1a %08x, %u ms\r\n",
+                    (unsigned)echoed, (unsigned)n, (unsigned)s.hash,
+                    (unsigned)(g_ms - t0));
+        return 0;
+    }
+    if (rc == 1) {
+        uart_printf("\r\ntcpecho: %u.%u.%u.%u:%u refused (RST)\r\n",
+                    ip[0], ip[1], ip[2], ip[3], port);
+        return 1;
+    }
+    if (rc == 2) {
+        uart_printf("\r\ntcpecho: closed after %u/%u bytes\r\n",
+                    (unsigned)echoed, (unsigned)n);
+        return 1;
+    }
+    if (rc == -1) {
+        uart_printf("tcpecho: no answer from %u.%u.%u.%u:%u\r\n",
+                    ip[0], ip[1], ip[2], ip[3], port);
+        return 1;
+    }
+    uart_puts("tcpecho: bad argument\r\n");
+    return 1;
+}
+
 int cmd_phyerr(int argc, char **argv)
 {
     unsigned secs = (argc >= 2) ? decarg(argv[1]) : 5u;

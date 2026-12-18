@@ -130,6 +130,7 @@ const cmd_t cmd_table[] = {
     {"sntp", "sntp [server]", "read the UTC time from an SNTP server (UDP/123)", cmd_sntp},
     {"dhcp", "dhcp", "get an address by DHCP and apply it", cmd_dhcp},
     {"tftp", "tftp get|put ip file [port|text...]", "TFTP client: get prints the file, put uploads text", cmd_tftp},
+    {"tcpecho", "tcpecho a.b.c.d port [text...]", "TCP echo round-trip on one connection", cmd_tcpecho},
     {"phyerr", "phyerr [secs]", "PHY/MAC error counters: link duty, MMC, symbol errors", cmd_phyerr},
     {"linkmon", "linkmon [secs]", "one line per second: link/energy duty, edges, runs, BCR", cmd_linkmon},
     {"loopback", "loopback [mac|phy|off] [count]", "internal loopback test, compare returned frames", cmd_loopback},

@@ -28,6 +28,7 @@ int cmd_dns(int argc, char **argv);
 int cmd_sntp(int argc, char **argv);
 int cmd_dhcp(int argc, char **argv);
 int cmd_tftp(int argc, char **argv);
+int cmd_tcpecho(int argc, char **argv);
 int cmd_phyerr(int argc, char **argv);
 int cmd_linkmon(int argc, char **argv);
 int cmd_loopback(int argc, char **argv);

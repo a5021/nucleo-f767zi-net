@@ -73,6 +73,48 @@ struct net_dhcp_lease {
  * -2 = server NAK, -3 = offer but no ACK. Does not apply the lease. */
 int net_dhcp(struct net_dhcp_lease *lease, uint32_t timeout_ms);
 
+/* Minimal active-open TCP client: one connection at a time, 512-byte
+ * segments, stop-and-wait (one unacknowledged segment), local port 5303.
+ * The peer's source MAC is learned once in net_tcp_open. */
+typedef void (*net_tcp_sink)(const uint8_t *data, uint32_t len, void *ctx);
+
+#define NET_TCP_CLOSED   0
+#define NET_TCP_SYN_SENT 1
+#define NET_TCP_OPEN     2
+#define NET_TCP_PEER_FIN 3
+#define NET_TCP_RESET    4
+
+struct net_tcp {
+    uint8_t  ip[4];
+    uint16_t sport, dport;
+    uint32_t seq;        /* next byte we will send */
+    uint32_t ack;        /* next byte we expect from the peer */
+    uint32_t snd_acked;  /* highest ACK received from the peer */
+    uint32_t snd_max;    /* highest SEQ sent (bounds valid ACKs) */
+    uint32_t rx_total;   /* bytes delivered to the sink so far */
+    int      state;
+};
+
+/* 0 = open, 1 = refused (RST), -1 = no answer. */
+int net_tcp_open(struct net_tcp *c, const uint8_t ip[4], uint16_t port,
+                 uint32_t timeout_ms);
+/* 0 = acked, -1 = timeout, -2 = closed or reset. Data arriving while we
+ * wait for an ACK is delivered to sink. */
+int net_tcp_send(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                 const void *data, uint32_t len, uint32_t timeout_ms);
+/* Wait until rx_total reaches want or the peer closes: 0 = reached,
+ * 1 = peer FIN early, 2 = reset, -1 = timeout. */
+int net_tcp_recv(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                 uint32_t want, uint32_t timeout_ms);
+void net_tcp_close(struct net_tcp *c, uint32_t timeout_ms);
+
+/* One-shot echo round-trip: open, send payload, read len bytes back into
+ * sink, close. 0 = full echo, 1 = refused, 2 = short echo / closed,
+ * -1 = timeout, -3 = bad argument. echoed_out = bytes delivered. */
+int net_tcpecho(const uint8_t server[4], uint16_t port,
+                const void *payload, uint32_t len, net_tcp_sink sink,
+                void *ctx, uint32_t *echoed_out, uint32_t timeout_ms);
+
 /* TFTP (RFC 1350, octet mode, 512-byte blocks, no options).
  * get: sink() receives each DATA payload in order, ctx passed through.
  * put: src[0..len) is uploaded; a len that is a multiple of 512 (0
