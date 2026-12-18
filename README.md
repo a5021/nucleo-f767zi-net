@@ -75,8 +75,16 @@ Network commands:
 
 ## Status
 
-ARP, ICMP echo responder, ICMP echo requester, ARP cache and TCP SYN probing all
-work against a router and a PC NIC. Measured 95-99% ICMP success.
+First working configuration, verified live on 2026-12-18 against a router
+(gateway 192.168.64.1) and a PC (192.168.64.242):
+
+- link 100% up at 100M full duplex; ICMP ping 3/3 to the gateway;
+- DHCP lease applied (address, mask, gateway, DNS, lease time);
+- DNS through the gateway, SNTP, TFTP get and put, TCP echo and HTTP GET
+  (the router's page and a PC server) all pass;
+- `make host-test` passes five host simulations (line editor, TFTP, TCP,
+  HTTP and the older commands); the stubs pad short frames to 60 bytes,
+  so the receive paths must and do use the IPv4 total length.
 
 Known limitation: the LAN8742A on this board never decodes an FLP page
 (`LPA` stays `0x0001`), so autonegotiation never completes. The driver tries it
