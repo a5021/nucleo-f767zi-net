@@ -297,7 +297,12 @@ void eth_link_task(void)
         n_kick++;
     }
 
-    if (kick_pending && g_ms - kick_at >= 40u) {
+    if (kick_pending) {
+        if (g_ms - kick_at < 40u)
+            return;
+        if ((mdio_read(0, 0) & 0x8000u) && g_ms - kick_at < 500u)
+            return;                          /* still in PHY soft reset */
+        mdio_write(0, 27, 0x8000);           /* keep auto-MDIX off */
         mdio_write(0, 0, 0x2000);            /* 100M half, autoneg off */
         MAC(MAC_CONFIG) = MAC_CONFIG_TE | MAC_CONFIG_RE | MAC_CONFIG_FES;
         kick_pending = 0;

@@ -2183,7 +2183,7 @@ static int phy_link_bit(void)
 static int mac_follow_hcdspeed(void)
 {
     uint16_t st = mdio_read(0, 31);
-    if (!(st & 0x1000u))                /* autoneg not done */
+    if (!(st & 0x1000u) || !phy_link_bit())  /* not done or no link */
         return 0;
     switch ((st >> 2) & 7u) {
     case 1: mac_speed(0, 0); return 1;  /* 10M half */
@@ -2204,7 +2204,7 @@ int cmd_sweep(int argc, char **argv)
         { 0x0100, 0, 1, "10M full"   },
         { 0x2000, 1, 0, "100M half"  },
         { 0x2100, 1, 1, "100M full"  },
-        { 0x3100, 0, 0, "autoneg"    },
+        { 0x3300, 0, 0, "autoneg"    },
     };
 
     eth_link_auto = 0;
