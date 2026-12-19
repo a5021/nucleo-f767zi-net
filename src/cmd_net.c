@@ -5,6 +5,7 @@
 #include "mdio.h"
 #include "eth.h"
 #include "net.h"
+#include "util.h"
 
 #define MAC_BASE 0x40028000u
 #define MAC_CONFIG_LM (1u << 12)
@@ -527,6 +528,171 @@ int cmd_udprate(int argc, char **argv)
 
     uart_puts(usage);
     return 1;
+}
+
+static int parse_port_spec(const char *s, unsigned *lo, unsigned *hi)
+{
+    unsigned a = 0, b = 0;
+    int n = 0, m = 0;
+
+    while (*s >= '0' && *s <= '9') {
+        a = a * 10u + (unsigned)(*s++ - '0');
+        n++;
+    }
+    if (!n)
+        return -1;
+    if (*s == '-') {
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            b = b * 10u + (unsigned)(*s++ - '0');
+            m++;
+        }
+        if (!m)
+            return -1;
+    } else {
+        b = a;
+    }
+    if (*s || a < 1u || b < 1u || a > 65535u || b > 65535u || a > b)
+        return -1;
+    *lo = a;
+    *hi = b;
+    return 0;
+}
+
+int cmd_tcpscan(int argc, char **argv)
+{
+    uint8_t ip[4];
+    unsigned lo = 0, hi = 0, timeout = 300;
+
+    if (argc < 3 || parse_host(argv[1], ip) != 0 ||
+        parse_port_spec(argv[2], &lo, &hi) != 0) {
+        uart_puts("usage: tcpscan host first[-last] [timeout_ms]\r\n");
+        return 1;
+    }
+    if (argc >= 4)
+        timeout = decarg(argv[3]);
+    if (timeout < 50u || timeout > 5000u)
+        timeout = 300u;
+    if (hi - lo + 1u > 1024u) {
+        hi = lo + 1023u;
+        uart_puts("tcpscan: range capped at 1024 ports\r\n");
+    }
+
+    unsigned open = 0, refused = 0, lost = 0;
+    for (unsigned p = lo; p <= hi; p++) {
+        uint32_t rtt = 0;
+        int r = net_tcping(ip, (uint16_t)p, timeout, &rtt);
+        if (r == 0) {
+            open++;
+            uart_printf("open    %u.%u.%u.%u:%u time %u ms\r\n",
+                        ip[0], ip[1], ip[2], ip[3], p, (unsigned)rtt);
+        } else if (r == 1) {
+            refused++;
+        } else {
+            lost++;
+        }
+    }
+    uart_printf("tcpscan %u.%u.%u.%u %u-%u: open %u refused %u timeout %u of %u\r\n",
+                ip[0], ip[1], ip[2], ip[3], lo, hi,
+                open, refused, lost, hi - lo + 1u);
+    return open ? 0 : 1;
+}
+
+static void tcp_rate_line(const char *tag, uint32_t bytes, uint32_t ms)
+{
+    if (!ms)
+        ms = 1;
+    uint32_t bps = (bytes / ms) * 1000u + ((bytes % ms) * 1000u) / ms;
+    uint32_t mbit100 = bps / 1250u;      /* bytes/s * 8 / 1e6, in 0.01 Mbit/s */
+    uart_printf("tcprate %s: %u B in %u ms: %u.%02u Mbit/s payload (MSS 512)\r\n",
+                tag, bytes, ms, mbit100 / 100u, mbit100 % 100u);
+}
+
+struct tcp_count_ctx {
+    uint32_t bytes;
+};
+
+static void tcp_count_sink(const uint8_t *data, uint32_t len, void *ctx)
+{
+    (void)data;
+    ((struct tcp_count_ctx *)ctx)->bytes += len;
+}
+
+int cmd_tcprate(int argc, char **argv)
+{
+    uint8_t ip[4];
+    unsigned port = 0, secs = 5;
+    int tx;
+
+    if (argc < 4 || (argv[1][0] != 't' && argv[1][0] != 'r') ||
+        parse_host(argv[2], ip) != 0) {
+        uart_puts("usage: tcprate tx|rx host port [secs]\r\n");
+        return 1;
+    }
+    tx = (argv[1][0] == 't');
+    port = decarg(argv[3]);
+    if (port == 0 || port > 65535u) {
+        uart_puts("tcprate: bad port\r\n");
+        return 1;
+    }
+    if (argc >= 5)
+        secs = decarg(argv[4]);
+    if (secs == 0 || secs > 60u)
+        secs = 5u;
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)
+        eth_link_task();
+
+    struct net_tcp c;
+    int rc = net_tcp_open(&c, ip, (uint16_t)port, 3000u);
+    if (rc == 1) {
+        uart_printf("tcprate: %u.%u.%u.%u:%u refused (RST)\r\n",
+                    ip[0], ip[1], ip[2], ip[3], port);
+        return 1;
+    }
+    if (rc != 0) {
+        uart_printf("tcprate: no answer from %u.%u.%u.%u:%u\r\n",
+                    ip[0], ip[1], ip[2], ip[3], port);
+        return 1;
+    }
+
+    if (tx) {
+        static uint8_t block[4096];
+        for (unsigned i = 0; i < sizeof block; i++)
+            block[i] = (uint8_t)(i * 7u + 1u);
+        uint32_t bytes = 0;
+        int err = 0;
+        t0 = g_ms;
+        while (g_ms - t0 < secs * 1000u) {
+            int sr = net_tcp_send_bulk(&c, 0, 0, block, sizeof block, 2000u);
+            if (sr != 0) {
+                err = sr;
+                break;
+            }
+            bytes += sizeof block;
+        }
+        uint32_t el = g_ms - t0;
+        net_tcp_close(&c, 1000u);
+        tcp_rate_line("tx", bytes, el);
+        if (err) {
+            uart_printf("tcprate: send failed (%d)\r\n", err);
+            return 1;
+        }
+        return bytes ? 0 : 1;
+    }
+
+    struct tcp_count_ctx cc = { 0 };
+    t0 = g_ms;
+    int rr = net_tcp_recv_for(&c, tcp_count_sink, &cc, secs * 1000u);
+    uint32_t el = g_ms - t0;
+    net_tcp_close(&c, 500u);
+    tcp_rate_line("rx", cc.bytes, el);
+    if (rr == 2) {
+        uart_puts("tcprate: connection reset\r\n");
+        return 1;
+    }
+    return cc.bytes ? 0 : 1;
 }
 
 static void lldp_print_text(const char *tag, const uint8_t *p, unsigned n)
@@ -1622,6 +1788,111 @@ int cmd_traceroute(int argc, char **argv)
     return 1;
 }
 
+/* Per-hop loss and RTT statistics using the same ICMP probes as traceroute. */
+struct mtr_slot {
+    uint8_t ip[4];
+    unsigned sent, recv;
+    uint32_t min, max, sum, last;
+};
+
+int cmd_mtr(int argc, char **argv)
+{
+    uint8_t dst[4];
+    if (argc < 2 || parse_host(argv[1], dst) != 0) {
+        uart_puts("usage: mtr host [rounds] [max_hops]\r\n");
+        return 1;
+    }
+    unsigned rounds = (argc >= 3) ? decarg(argv[2]) : 5u;
+    if (rounds < 1u || rounds > 20u)
+        rounds = 5u;
+    unsigned max = (argc >= 4) ? decarg(argv[3]) : 30u;
+    if (max < 1u || max > 64u)
+        max = 30u;
+
+    uint32_t t0 = g_ms;
+    while (!eth_tx_ready() && g_ms - t0 < 6000u)
+        eth_link_task();
+
+    static struct mtr_slot s[64];
+    for (unsigned i = 0; i < max; i++) {
+        for (int k = 0; k < 4; k++)
+            s[i].ip[k] = 0;
+        s[i].sent = s[i].recv = 0;
+        s[i].min = 0xFFFFFFFFu;
+        s[i].max = s[i].sum = s[i].last = 0;
+    }
+
+    uint16_t seq = 1;
+    unsigned dest_hop = 0, max_sent = 0, reached_any = 0;
+    for (unsigned r = 0; r < rounds; r++) {
+        unsigned silent = 0;
+        unsigned limit = dest_hop ? dest_hop : max;
+        for (unsigned h = 1; h <= limit; h++) {
+            uint8_t hop[4] = { 0, 0, 0, 0 };
+            int reached = 0;
+            uint32_t rtt = 0;
+            int rc = net_trace_hop(dst, seq++, (uint8_t)h, 1000u, hop,
+                                   &reached, &rtt);
+            struct mtr_slot *e = &s[h - 1];
+            e->sent++;
+            if (h > max_sent)
+                max_sent = h;
+            if (rc == 0) {
+                e->recv++;
+                for (int k = 0; k < 4; k++)
+                    e->ip[k] = hop[k];
+                if (rtt < e->min) e->min = rtt;
+                if (rtt > e->max) e->max = rtt;
+                e->sum += rtt;
+                e->last = rtt;
+                silent = 0;
+                if (reached) {
+                    dest_hop = h;
+                    reached_any = 1;
+                    break;
+                }
+            } else {
+                silent++;
+                if (silent >= 3u)
+                    break;
+            }
+        }
+    }
+
+    uart_printf("mtr to %u.%u.%u.%u, %u rounds, %u hops max, 1000 ms timeout\r\n",
+                dst[0], dst[1], dst[2], dst[3], rounds, max);
+    uart_puts("hop  host             sent recv loss  last   avg   min   max\r\n");
+    for (unsigned h = 1; h <= max_sent; h++) {
+        struct mtr_slot *e = &s[h - 1];
+        if (!e->sent)
+            continue;
+        char ipbuf[16];
+        if (e->recv)
+            snprintf(ipbuf, sizeof ipbuf, "%u.%u.%u.%u",
+                     e->ip[0], e->ip[1], e->ip[2], e->ip[3]);
+        else
+            snprintf(ipbuf, sizeof ipbuf, "*");
+        unsigned loss = 100u * (e->sent - e->recv) / e->sent;
+        uart_printf(" %2u  %-15s  %4u %4u %3u%%",
+                    h, ipbuf, e->sent, e->recv, loss);
+        if (e->recv) {
+            unsigned avg = e->sum / e->recv;
+            uart_printf("  %4u  %4u  %4u  %4u\r\n",
+                        (unsigned)e->last, avg, (unsigned)e->min,
+                        (unsigned)e->max);
+        } else {
+            uart_puts("     -     -     -     -\r\n");
+        }
+    }
+    if (reached_any) {
+        uart_printf("mtr: reached %u.%u.%u.%u in %u hops\r\n",
+                    dst[0], dst[1], dst[2], dst[3], dest_hop);
+        return 0;
+    }
+    uart_puts("mtr: destination not reached\r\n");
+    return 1;
+}
+
 /* Passive frame printer: prints the first 200 frames matching the filter
  * (all, arp, ip, icmp, tcp, udp) during the window. Answers nothing. */
 static int word_is(const char *s, const char *w)
@@ -1630,6 +1901,14 @@ static int word_is(const char *s, const char *w)
         if (*s++ != *w++)
             return 0;
     return *s == 0;
+}
+
+static int addr4_eq(const uint8_t a[4], const uint8_t b[4])
+{
+    for (int i = 0; i < 4; i++)
+        if (a[i] != b[i])
+            return 0;
+    return 1;
 }
 
 static void sniff_flags(char *out, uint8_t fl)
@@ -1648,7 +1927,41 @@ int cmd_sniff(int argc, char **argv)
     unsigned secs = (argc >= 2) ? decarg(argv[1]) : 5u;
     if (secs < 1u || secs > 120u)
         secs = 5u;
-    const char *filter = (argc >= 3) ? argv[2] : "all";
+    const char *filter = "all";
+    uint8_t host[4] = { 0, 0, 0, 0 };
+    uint16_t want_port = 0;
+    int have_host = 0, have_port = 0;
+
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i];
+        if (word_is(a, "host")) {
+            if (i + 1 >= argc || parse_ip(argv[++i], host) != 0) {
+                uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host a.b.c.d] [port N]\r\n");
+                return 1;
+            }
+            have_host = 1;
+        } else if (word_is(a, "port")) {
+            unsigned p = 0;
+            if (i + 1 >= argc)
+                p = 0;
+            else
+                p = decarg(argv[++i]);
+            if (p == 0 || p > 65535u) {
+                uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host a.b.c.d] [port N]\r\n");
+                return 1;
+            }
+            want_port = (uint16_t)p;
+            have_port = 1;
+        } else if (word_is(a, "all") || word_is(a, "arp") ||
+                   word_is(a, "ip") || word_is(a, "icmp") ||
+                   word_is(a, "tcp") || word_is(a, "udp")) {
+            filter = a;
+        } else {
+            uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host a.b.c.d] [port N]\r\n");
+            return 1;
+        }
+    }
+
     int f_all = word_is(filter, "all");
     int f_arp = f_all || word_is(filter, "arp");
     int f_ip = f_all || word_is(filter, "ip") || word_is(filter, "icmp") ||
@@ -1656,15 +1969,24 @@ int cmd_sniff(int argc, char **argv)
     int f_icmp = f_all || word_is(filter, "icmp");
     int f_tcp = f_all || word_is(filter, "tcp");
     int f_udp = f_all || word_is(filter, "udp");
+    if (have_host || have_port) {
+        f_arp = 0;                     /* host/port filters are IPv4-only */
+        f_ip = 1;
+    }
     if (!f_arp && !f_ip) {
-        uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp]\r\n");
+        uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host a.b.c.d] [port N]\r\n");
         return 1;
     }
 
     static uint8_t f[1600];
     unsigned shown = 0;
     uint32_t t0 = g_ms;
-    uart_printf("sniff %u s, filter %s\r\n", secs, filter);
+    uart_printf("sniff %u s, filter %s", secs, filter);
+    if (have_host)
+        uart_printf(" host %u.%u.%u.%u", host[0], host[1], host[2], host[3]);
+    if (have_port)
+        uart_printf(" port %u", (unsigned)want_port);
+    uart_puts("\r\n");
     while (g_ms - t0 < secs * 1000u && shown < 200u) {
         int len = eth_recv(f, sizeof f);
         if (len < 14) {
@@ -1675,7 +1997,7 @@ int cmd_sniff(int argc, char **argv)
         uint16_t et = (uint16_t)(((uint16_t)f[12] << 8) | f[13]);
 
         if (et == 0x0806u) {
-            if (!f_arp || len < 14 + 28)
+            if (!f_arp || have_host || have_port || len < 14 + 28)
                 continue;
             const uint8_t *a = f + 14;
             unsigned op = ((unsigned)a[6] << 8) | a[7];
@@ -1694,7 +2016,7 @@ int cmd_sniff(int argc, char **argv)
             continue;
         }
         if (et != 0x0800u) {
-            if (f_all) {
+            if (f_all && !have_host && !have_port) {
                 uart_printf(" %5u ETH  type %04x len %d\r\n",
                             (unsigned)t, et, len);
                 shown++;
@@ -1714,9 +2036,12 @@ int cmd_sniff(int argc, char **argv)
             continue;
         uint32_t l4 = tot - ihl;
         const uint8_t *p = ip + ihl;
+        if (have_host &&
+            !(addr4_eq(ip + 12, host) || addr4_eq(ip + 16, host)))
+            continue;
 
         if (ip[9] == 1u) {
-            if (!f_icmp || l4 < 8u)
+            if (!f_icmp || l4 < 8u || have_port)
                 continue;
             unsigned type = p[0], code = p[1];
             if (type == 8u || type == 0u)
@@ -1736,6 +2061,10 @@ int cmd_sniff(int argc, char **argv)
             uint32_t thl = (uint32_t)(p[12] >> 4) * 4u;
             if (thl < 20u || l4 < thl)
                 continue;
+            if (have_port &&
+                ((((unsigned)p[0] << 8) | p[1]) != want_port) &&
+                ((((unsigned)p[2] << 8) | p[3]) != want_port))
+                continue;
             char fl[8];
             sniff_flags(fl, p[13]);
             uart_printf(" %5u TCP  %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u [%s] len %u\r\n",
@@ -1747,6 +2076,10 @@ int cmd_sniff(int argc, char **argv)
         } else if (ip[9] == 17u) {
             if (!f_udp || l4 < 8u)
                 continue;
+            if (have_port &&
+                ((((unsigned)p[0] << 8) | p[1]) != want_port) &&
+                ((((unsigned)p[2] << 8) | p[3]) != want_port))
+                continue;
             uart_printf(" %5u UDP  %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u len %u\r\n",
                         (unsigned)t, ip[12], ip[13], ip[14], ip[15],
                         ((unsigned)p[0] << 8) | p[1],
@@ -1754,7 +2087,7 @@ int cmd_sniff(int argc, char **argv)
                         ((unsigned)p[2] << 8) | p[3],
                         (unsigned)(l4 - 8u));
         } else {
-            if (!f_all && !word_is(filter, "ip"))
+            if (have_port || (!f_all && !word_is(filter, "ip")))
                 continue;
             uart_printf(" %5u IP   proto %u %u.%u.%u.%u -> %u.%u.%u.%u len %u\r\n",
                         (unsigned)t, ip[9],
@@ -2031,8 +2364,25 @@ int cmd_arp(int argc, char **argv)
     uint32_t t0;
     int n;
 
-    if (argc < 2 || parse_ip(argv[1], ip) != 0) {
-        uart_puts("usage: arp <a.b.c.d>\r\n");
+    if (argc < 2 || word_is(argv[1], "-a") || word_is(argv[1], "a")) {
+        static struct net_arp_show tab[8];
+        unsigned cnt = net_arp_table(tab, 8);
+        if (!cnt)
+            uart_puts("arp: cache empty\r\n");
+        for (unsigned i = 0; i < cnt; i++) {
+            uint32_t ttl = (tab[i].ttl_ms + 500u) / 1000u;
+            uart_printf(" %u.%u.%u.%u  %02x:%02x:%02x:%02x:%02x:%02x  ttl %u s\r\n",
+                        tab[i].ip[0], tab[i].ip[1], tab[i].ip[2], tab[i].ip[3],
+                        tab[i].mac[0], tab[i].mac[1], tab[i].mac[2],
+                        tab[i].mac[3], tab[i].mac[4], tab[i].mac[5],
+                        (unsigned)ttl);
+        }
+        if (cnt)
+            uart_printf("arp: %u entries\r\n", cnt);
+        return 0;
+    }
+    if (parse_ip(argv[1], ip) != 0) {
+        uart_puts("usage: arp [ip|-a]\r\n");
         return 1;
     }
 

@@ -310,6 +310,22 @@ static void arp_cache_put(const uint8_t ip[4], const uint8_t mac[6])
     arp_cache[slot].expires = g_ms + ARP_TTL_MS;
 }
 
+unsigned net_arp_table(struct net_arp_show *out, unsigned max)
+{
+    unsigned n = 0;
+    for (unsigned i = 0; i < ARP_CACHE_SIZE && n < max; i++) {
+        if (arp_cache[i].expires == 0u ||
+            (int32_t)(arp_cache[i].expires - g_ms) <= 0)
+            continue;
+        ip_cpy(out[n].ip, arp_cache[i].ip);
+        for (int k = 0; k < 6; k++)
+            out[n].mac[k] = arp_cache[i].mac[k];
+        out[n].ttl_ms = arp_cache[i].expires - g_ms;
+        n++;
+    }
+    return n;
+}
+
 static int peer_ready(const uint8_t ip[4], uint32_t timeout_ms)
 {
     int slot = arp_cache_find(ip);
@@ -823,6 +839,54 @@ int net_tcp_send(struct net_tcp *c, net_tcp_sink sink, void *ctx,
 
 /* Wait until rx_total reaches want, the peer closes or the timeout strikes.
  * 0 = want reached, 1 = peer closed early (FIN), 2 = reset, -1 = timeout. */
+int net_tcp_send_bulk(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                      const void *data, uint32_t len, uint32_t timeout_ms)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    const uint32_t win = 4096u;
+
+    while (len) {
+        uint32_t block = len > win ? win : len;
+        uint32_t s0 = c->seq;
+        uint32_t end = s0 + block;
+        unsigned tries = 0;
+        int done = 0;
+
+        for (;;) {
+            c->snd_max = end;
+            for (uint32_t off = 0; off < block;) {
+                uint32_t chunk = block - off > TCP_MSS ? TCP_MSS : block - off;
+                if (tcp_seg(c->ip, c->sport, c->dport, s0 + off, c->ack,
+                            TCP_ACK | TCP_PSH, p + off, chunk) < 0)
+                    return -1;
+                off += chunk;
+            }
+            uint32_t deadline = g_ms + timeout_ms;
+            while ((int32_t)(deadline - g_ms) > 0) {
+                if ((int32_t)(c->snd_acked - end) >= 0)
+                    break;
+                if (c->state == NET_TCP_RESET || c->state == NET_TCP_PEER_FIN)
+                    break;
+                tcp_pump(c, deadline, sink, ctx);
+            }
+            if ((int32_t)(c->snd_acked - end) >= 0) {
+                done = 1;
+                break;
+            }
+            if (c->state == NET_TCP_RESET || c->state == NET_TCP_PEER_FIN)
+                return -2;
+            if (++tries > TCP_RETRIES)
+                return -1;
+        }
+        if (!done)
+            return -1;
+        c->seq = end;
+        p += block;
+        len -= block;
+    }
+    return 0;
+}
+
 int net_tcp_recv(struct net_tcp *c, net_tcp_sink sink, void *ctx,
                  uint32_t want, uint32_t timeout_ms)
 {
@@ -850,6 +914,25 @@ int net_tcp_recv(struct net_tcp *c, net_tcp_sink sink, void *ctx,
         tcp_ack(c);                    /* duplicate ACK: nudge the peer */
     }
     return 0;
+}
+
+int net_tcp_recv_for(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                     uint32_t duration_ms)
+{
+    uint32_t end = g_ms + duration_ms;
+
+    while ((int32_t)(end - g_ms) > 0) {
+        if (c->state == NET_TCP_PEER_FIN)
+            return 0;
+        if (c->state == NET_TCP_RESET || c->state != NET_TCP_OPEN)
+            return 2;
+        tcp_pump(c, end, sink, ctx);
+    }
+    if (c->state == NET_TCP_PEER_FIN)
+        return 0;
+    if (c->state == NET_TCP_RESET || c->state != NET_TCP_OPEN)
+        return 2;
+    return 1;
 }
 
 void net_tcp_close(struct net_tcp *c, uint32_t timeout_ms)

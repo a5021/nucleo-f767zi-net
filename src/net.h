@@ -68,6 +68,14 @@ struct net_arp_entry {
     uint8_t ip[4];
     uint8_t mac[6];
 };
+struct net_arp_show {
+    uint8_t ip[4];
+    uint8_t mac[6];
+    uint32_t ttl_ms;
+};
+/* Snapshot of the live ARP cache (up to max entries); returns count. */
+unsigned net_arp_table(struct net_arp_show *out, unsigned max);
+
 int net_arpscan(const uint8_t first[4], unsigned count, uint32_t wait_ms,
                 struct net_arp_entry *out, unsigned max);
 
@@ -136,10 +144,18 @@ int net_tcp_open(struct net_tcp *c, const uint8_t ip[4], uint16_t port,
  * wait for an ACK is delivered to sink. */
 int net_tcp_send(struct net_tcp *c, net_tcp_sink sink, void *ctx,
                  const void *data, uint32_t len, uint32_t timeout_ms);
+/* Bulk send with a small 4 KB window (up to 8 x 512-byte segments in
+ * flight). Intended for throughput tests; same return values as send. */
+int net_tcp_send_bulk(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                      const void *data, uint32_t len, uint32_t timeout_ms);
 /* Wait until rx_total reaches want or the peer closes: 0 = reached,
  * 1 = peer FIN early, 2 = reset, -1 = timeout. */
 int net_tcp_recv(struct net_tcp *c, net_tcp_sink sink, void *ctx,
                  uint32_t want, uint32_t timeout_ms);
+/* Receive for up to duration_ms or until the peer closes:
+ * 0 = peer closed, 1 = duration elapsed, 2 = reset. */
+int net_tcp_recv_for(struct net_tcp *c, net_tcp_sink sink, void *ctx,
+                     uint32_t duration_ms);
 void net_tcp_close(struct net_tcp *c, uint32_t timeout_ms);
 /* Read until the peer closes (FIN). 0 = closed in order, 2 = reset,
  * -1 = timeout. Needed when the length is not known in advance. */
