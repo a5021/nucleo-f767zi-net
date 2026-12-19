@@ -132,9 +132,11 @@ static int phy_start(void)
             return -2;
     }
 
-    /* 100M full, autoneg off, Auto-MDIX disabled (forced MDI) */
+    /* 100M half, autoneg off, Auto-MDIX disabled (forced MDI). Half
+     * matches the IEEE parallel-detection default of an auto-negotiating
+     * partner; full caused 50% loss under bidirectional load. */
     mdio_write(0, 27, 0x8000);
-    mdio_write(0, 0, 0x2100);
+    mdio_write(0, 0, 0x2000);
     return 0;
 }
 
@@ -245,11 +247,13 @@ int eth_tx_ready(void)
 }
 
 /* Link supervision. Auto-negotiation is not available on this PHY (the
- * 10BASE-T/FLP analog path is dead), so 100M full duplex is forced with
- * Auto-MDIX disabled as soon as the first call runs. The MAC stays
- * enabled regardless of the link bit; eth_flapfix optionally restarts the
- * PHY after a receive stall (off by default: an idle network looks the
- * same). */
+ * 10BASE-T/FLP analog path is dead), so 100M half duplex is forced with
+ * Auto-MDIX disabled as soon as the first call runs. Half matches the
+ * partner's parallel-detection default; forced full lost 50% of frames
+ * under simultaneous bidirectional traffic (11787/23585 arrived), while
+ * half delivered 18413/18413 with 0% loss. The MAC stays enabled
+ * regardless of the link bit; eth_flapfix optionally restarts the PHY
+ * after a receive stall (off by default: an idle network looks the same). */
 void eth_link_task(void)
 {
     static int started;
@@ -270,9 +274,8 @@ void eth_link_task(void)
            swaps the pair before the next attempt - measured 100% link
            with SCSIR.AMDIXCTRL=1 forced MDI, 10% with Auto-MDIX on. */
         mdio_write(0, 27, 0x8000);   /* SCSIR: disable Auto-MDIX, force MDI */
-        mdio_write(0, 0, 0x2100);    /* 100M full, autoneg off */
-        MAC(MAC_CONFIG) = MAC_CONFIG_TE | MAC_CONFIG_RE
-                          | MAC_CONFIG_FES | MAC_CONFIG_DM;
+        mdio_write(0, 0, 0x2000);    /* 100M half, autoneg off */
+        MAC(MAC_CONFIG) = MAC_CONFIG_TE | MAC_CONFIG_RE | MAC_CONFIG_FES;
         link_is_up = 1;
         started = 1;
         return;
@@ -295,9 +298,8 @@ void eth_link_task(void)
     }
 
     if (kick_pending && g_ms - kick_at >= 40u) {
-        mdio_write(0, 0, 0x2100);            /* 100M full, autoneg off */
-        MAC(MAC_CONFIG) = MAC_CONFIG_TE | MAC_CONFIG_RE
-                          | MAC_CONFIG_FES | MAC_CONFIG_DM;
+        mdio_write(0, 0, 0x2000);            /* 100M half, autoneg off */
+        MAC(MAC_CONFIG) = MAC_CONFIG_TE | MAC_CONFIG_RE | MAC_CONFIG_FES;
         kick_pending = 0;
     }
 }

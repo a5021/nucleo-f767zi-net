@@ -1278,7 +1278,7 @@ int cmd_loopback(int argc, char **argv)
 
     if (is_off) {
         REG32(MAC_BASE) = (cfg & ~MAC_CONFIG_LM) | (1u << 3) | (1u << 2);
-        mdio_write(0, 0, 0x2100);
+        mdio_write(0, 0, 0x2000);
         uart_puts("loopback off\r\n");
         return 0;
     }
@@ -1336,7 +1336,7 @@ int cmd_loopback(int argc, char **argv)
     eth_mmc_read(&b);
     REG32(MAC_BASE) = cfg | (1u << 3) | (1u << 2);
     if (is_phy)
-        mdio_write(0, 0, 0x2100);
+        mdio_write(0, 0, 0x2000);
 
     uart_printf("loopback %s: sent %u, got %u, match %u, crc %u, align %u, "
                 "txgood %u\r\n",
@@ -1379,9 +1379,9 @@ int cmd_anprobe(int argc, char **argv)
 
     /* back to the mode this board actually works in */
     mdio_write(0, 4, 0x01E1);
-    mdio_write(0, 0, 0x2100);
-    REG32(MAC_BASE) = (1u << 3) | (1u << 2) | (1u << 14) | (1u << 11);
-    uart_puts("anprobe: restored 100M full forced\r\n");
+    mdio_write(0, 0, 0x2000);
+    REG32(MAC_BASE) = (1u << 3) | (1u << 2) | (1u << 14);
+    uart_puts("anprobe: restored 100M half forced\r\n");
     return 0;
 }
 

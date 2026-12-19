@@ -93,7 +93,8 @@ Network commands:
 First working configuration, verified live on 2026-12-18 against a router
 (gateway 192.168.64.1) and a PC (192.168.64.242):
 
-- link 100% up at 100M full duplex; ICMP ping 3/3 to the gateway;
+- link 100% up at 100M half duplex (the partner's parallel-detection
+  default); ICMP ping 3/3 to the gateway;
 - DHCP lease applied (address, mask, gateway, DNS, lease time);
 - DNS through the gateway, SNTP, TFTP get and put, TCP echo and HTTP GET
   (the router's page and a PC server) all pass;
@@ -104,16 +105,23 @@ First working configuration, verified live on 2026-12-18 against a router
   HTTP and the older commands); every transmitted frame's IPv4/ICMP/TCP/UDP
   checksum is verified, the stubs pad short frames to 60 bytes, and the DNS,
   DHCP, LLDP TLV, ARP/ICMP responder and 2^32 sequence wrap cases are covered;
-- `tools/live_check.py` passes 16/16 checks against the board and the PC.
+- `tools/live_check.py` passes 16/16 checks against the board and the PC;
+- load: one-way UDP 1472 B payload 56.6 Mbit/s (23660/23660 datagrams, 0 loss);
+  simultaneous board-to-PC echo traffic 44.0 Mbit/s each way, 18413/18413
+  datagrams delivered (0 loss) with the link in half duplex. Forced full
+  duplex against the same switch lost 50% (11787/23585) under that
+  bidirectional load - duplex mismatch with the partner's parallel detection.
 
 Known limitation: on this unit the LAN8742A's 10BASE-T/FLP analog path does not
 work. Auto-negotiation never receives a page (`LPA` stays `0x0001`, `ANER`
 page-received 0, no AN interrupt bits), and forced 10M raises the link
 bit but carries no frames; the 10M near-end loopback (`loopback phy10`) still
 passes, so the 10M digital path is fine. 10BASE-T and auto-negotiation are
-therefore out of scope for this board. The driver forces 100M full duplex and
-disables Auto-MDIX (`SCSIR`/reg 27 = `0x8000`, forced MDI) immediately at
-startup, with no auto-negotiation wait. Auto-MDIX must stay off: in manual 100M
+therefore out of scope for this board. The driver forces 100M half duplex
+(matching the partner's parallel-detection default; forced full mismatched and
+lost half the frames under bidirectional load) and disables Auto-MDIX
+(`SCSIR`/reg 27 = `0x8000`, forced MDI) immediately at startup, with no
+auto-negotiation wait. Auto-MDIX must stay off: in manual 100M
 mode with Auto-MDIX on, the link rises for ~200 ms and drops while the
 auto-MDIX crossover timer (~2 s) swaps pairs (10% link duty, 2/10 ping); with
 it off the link is 100% and pings 10/10. See `src/eth.c`.
