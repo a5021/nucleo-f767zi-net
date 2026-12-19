@@ -193,8 +193,12 @@ def main():
         c.cmd('ifconfig mask 255.255.255.0', 0.3)
         c.cmd('ifconfig gw %s' % GW, 0.3)
         c.cmd('ifconfig dns %s' % GW, 0.3)
-        time.sleep(6.0)                    # autoneg attempt, then forced 100M
-        info = c.cmd('ifconfig', 0.5)
+        info = ''
+        for _ in range(20):                # forced 100M: link up in ms
+            info = c.cmd('ifconfig', 0.25)
+            if 'link up' in info:
+                break
+            time.sleep(0.1)
         check('link up', 'link up' in info, info)
 
         out = c.cmd('ping %s 3' % GW, 5.0)

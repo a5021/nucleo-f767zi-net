@@ -106,11 +106,14 @@ First working configuration, verified live on 2026-12-18 against a router
   DHCP, LLDP TLV, ARP/ICMP responder and 2^32 sequence wrap cases are covered;
 - `tools/live_check.py` passes 16/16 checks against the board and the PC.
 
-Known limitation: the LAN8742A on this board never decodes an FLP page
-(`LPA` stays `0x0001`), so autonegotiation never completes. The driver tries it
-for 5 s, then forces 100M full duplex. Auto-MDIX must be disabled at the same
-time (`SCSIR`/reg 27 = `0x8000`, forced MDI): in manual 100M mode with
-Auto-MDIX left on, the link comes up for ~200 ms, drops, and the auto-MDIX
-crossover timer (~2 s) swaps the pair before the next attempt, which measured
-about 10% link duty and 2/10 ping replies. With Auto-MDIX off the link is 100%
-and ping replies 10/10. See the comments in `src/eth.c`.
+Known limitation: on this unit the LAN8742A's 10BASE-T/FLP analog path does not
+work. Auto-negotiation never receives a page (`LPA` stays `0x0001`, `ANER`
+page-received 0, no AN interrupt bits), and forced 10M raises the link
+bit but carries no frames; the 10M near-end loopback (`loopback phy10`) still
+passes, so the 10M digital path is fine. 10BASE-T and auto-negotiation are
+therefore out of scope for this board. The driver forces 100M full duplex and
+disables Auto-MDIX (`SCSIR`/reg 27 = `0x8000`, forced MDI) immediately at
+startup, with no auto-negotiation wait. Auto-MDIX must stay off: in manual 100M
+mode with Auto-MDIX on, the link rises for ~200 ms and drops while the
+auto-MDIX crossover timer (~2 s) swaps pairs (10% link duty, 2/10 ping); with
+it off the link is 100% and pings 10/10. See `src/eth.c`.

@@ -112,15 +112,15 @@ static void pin_af11(uint32_t base, unsigned pin)
                           | (11u << ((pin - 8) * 4));
 }
 
-/* PHY soft reset + autonegotiation start. Returns 0 on success. */
+/* PHY soft reset, then forced 100M full duplex. This unit's PHY never
+ * decodes an FLP page (the 10BASE-T analog path used by auto-negotiation
+ * and by 10BASE-T is not working), so auto-negotiation is not attempted. */
 static int phy_start(void)
 {
     uint16_t id1 = mdio_read(0, 2);
     if (id1 != 0x0007u)
         return -1;
 
-    /* MODE[2:0] = 111 (all capable, autoneg on), PHYAD = 0 */
-    mdio_write(0, 18, 0x60E0);
     mdio_write(0, 0, 0x8000); /* soft reset */
 
     uint32_t t = g_ms;
@@ -132,8 +132,9 @@ static int phy_start(void)
             return -2;
     }
 
-    mdio_write(0, 4, 0x01E1);  /* advertise 10/100, half+full */
-    mdio_write(0, 0, 0x1200);  /* autoneg enable + restart */
+    /* 100M full, autoneg off, Auto-MDIX disabled (forced MDI) */
+    mdio_write(0, 27, 0x8000);
+    mdio_write(0, 0, 0x2100);
     return 0;
 }
 
@@ -214,7 +215,7 @@ int eth_init(const uint8_t mac[6])
     DMA(DMA_OP_MODE) = DMA_OP_TSF | DMA_OP_RSF | DMA_OP_FTF;
     DMA(DMA_OP_MODE) |= DMA_OP_ST | DMA_OP_SR;
 
-    /* MAC TX/RX stay off until the link is up (eth_link_task) */
+    /* MAC TX/RX are enabled by the first eth_link_task call */
     link_is_up = 0;
     return 0;
 }
@@ -243,55 +244,26 @@ int eth_tx_ready(void)
     return (MAC(MAC_CONFIG) & MAC_CONFIG_TE) != 0;
 }
 
-/* Non-blocking link supervision. Speed and duplex always come from the PHY
- * (reg 31 HCDSPEED), so this also works after parallel detection
- * (partner without autoneg => 10/100 half duplex). */
+/* Link supervision. Auto-negotiation is not available on this PHY (the
+ * 10BASE-T/FLP analog path is dead), so 100M full duplex is forced with
+ * Auto-MDIX disabled as soon as the first call runs. The MAC stays
+ * enabled regardless of the link bit; eth_flapfix optionally restarts the
+ * PHY after a receive stall (off by default: an idle network looks the
+ * same). */
 void eth_link_task(void)
 {
+    static int started;
     static uint32_t last;
-    static uint32_t t_start;
-    static int forced;
     static uint32_t rx_seen, rx_change, kick_at;
     static int kick_pending;
 
     if (!eth_link_auto)
         return;
-    if (g_ms - last < 250u)
+    if (last && g_ms - last < 250u)
         return;
     last = g_ms;
 
-    if (!t_start)
-        t_start = g_ms;
-
-    /* Autoneg is tried for 5 s. This PHY never decodes an FLP page from
-       the switch (reg 6 page-received stays 0), so autoneg can never
-       complete; the switch does accept forced 100BASE-TX full duplex
-       through parallel detection. */
-    if (!forced) {
-        if (g_ms - t_start < 5000u) {
-            int up = phy_link();
-            if (up && !link_is_up) {
-                uint32_t cfg = MAC(MAC_CONFIG);
-                int speed100 = 0, full = 0;
-                switch ((mdio_read(0, 31) >> 2) & 7u) {
-                case 1: break;
-                case 5: full = 1; break;
-                case 2: speed100 = 1; break;
-                case 6: speed100 = 1; full = 1; break;
-                default: return;             /* not resolved yet */
-                }
-                cfg &= ~(MAC_CONFIG_FES | MAC_CONFIG_DM);
-                if (speed100) cfg |= MAC_CONFIG_FES;
-                if (full)     cfg |= MAC_CONFIG_DM;
-                MAC(MAC_CONFIG) = cfg | MAC_CONFIG_TE | MAC_CONFIG_RE;
-                link_is_up = 1;
-            }
-            /* Do not turn the MAC back off when the link bit drops: on this
-               unit it flaps at a 10-30 % duty cycle and gating TE/RE on it
-               kept the receiver dead most of the time. */
-            return;
-        }
-
+    if (!started) {
         /* Manual 100M full with Auto-MDIX left enabled flaps: link comes
            up for ~200 ms, drops, and the auto-MDIX crossover timer
            (~2.2 s, the 1984 ms extension in ENCTR plus the base delay)
@@ -299,26 +271,13 @@ void eth_link_task(void)
            with SCSIR.AMDIXCTRL=1 forced MDI, 10% with Auto-MDIX on. */
         mdio_write(0, 27, 0x8000);   /* SCSIR: disable Auto-MDIX, force MDI */
         mdio_write(0, 0, 0x2100);    /* 100M full, autoneg off */
-        {
-            uint32_t cfg = MAC_CONFIG_TE | MAC_CONFIG_RE;
-            switch ((mdio_read(0, 31) >> 2) & 7u) {
-            case 1: break;
-            case 5: cfg |= MAC_CONFIG_DM; break;
-            case 2: cfg |= MAC_CONFIG_FES; break;
-            default: cfg |= MAC_CONFIG_FES | MAC_CONFIG_DM;
-            }
-            MAC(MAC_CONFIG) = cfg;
-        }
+        MAC(MAC_CONFIG) = MAC_CONFIG_TE | MAC_CONFIG_RE
+                          | MAC_CONFIG_FES | MAC_CONFIG_DM;
         link_is_up = 1;
-        forced = 1;
+        started = 1;
         return;
     }
 
-    /* Forced mode: the MAC stays enabled (the link bit of this unit flaps
-       and gating TE/RE on it keeps the MAC off most of the time). The PHY
-       also loses its link for seconds at a time while nothing on the wire
-       changes; eth_flapfix arms a restart of the PHY link after a receive
-       stall, off by default because an idle network looks the same. */
     if (!eth_flapfix)
         return;
 
