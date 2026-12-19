@@ -1270,6 +1270,7 @@ int cmd_loopback(int argc, char **argv)
     static uint8_t rx[1600];
     int is_phy = (mode[0] == 'p');
     int is_off = (mode[0] == 'o');
+    int is_10 = is_phy && mode[3] == '1';       /* phy10: 10M loopback */
     uint32_t cfg = REG32(MAC_BASE);
 
     if (count == 0u || count > 200u)
@@ -1286,9 +1287,11 @@ int cmd_loopback(int argc, char **argv)
     eth_mmc_read(&a);
 
     if (is_phy) {
-        REG32(MAC_BASE) = (cfg & ~MAC_CONFIG_LM) | (1u << 3) | (1u << 2) |
-                          (1u << 14) | (1u << 11);   /* 100M full */
-        mdio_write(0, 0, 0x6100);   /* loopback, 100M full, autoneg off */
+        /* the MAC speed must match the PHY: clear FES/DM before setting */
+        REG32(MAC_BASE) = (cfg & ~(MAC_CONFIG_LM | (1u << 14) | (1u << 11))) |
+                          (1u << 3) | (1u << 2) |
+                          (is_10 ? 0u : (1u << 14)) | (1u << 11); /* full */
+        mdio_write(0, 0, is_10 ? 0x4100 : 0x6100); /* loopback, AN off */
     } else {
         REG32(MAC_BASE) = (cfg & ~MAC_CONFIG_LM) | MAC_CONFIG_LM |
                           (1u << 3) | (1u << 2);
@@ -1335,10 +1338,13 @@ int cmd_loopback(int argc, char **argv)
     if (is_phy)
         mdio_write(0, 0, 0x2100);
 
-    uart_printf("loopback %s: sent %u, got %u, match %u, crc %u, align %u\r\n",
-                is_phy ? "phy" : "mac", sent, got, match,
+    uart_printf("loopback %s: sent %u, got %u, match %u, crc %u, align %u, "
+                "txgood %u\r\n",
+                is_10 ? "phy10" : (is_phy ? "phy" : "mac"),
+                sent, got, match,
                 (unsigned)(b.rx_crc - a.rx_crc),
-                (unsigned)(b.rx_align - a.rx_align));
+                (unsigned)(b.rx_align - a.rx_align),
+                (unsigned)(b.tx_good - a.tx_good));
     return match == sent ? 0 : 1;
 }
 

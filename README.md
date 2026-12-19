@@ -72,7 +72,7 @@ Network commands:
 | `tcpserve [port] [secs]` | passive TCP echo server, accepts one connection (default 5000, 15 s) |
 | `phyerr [secs]` | PHY/MAC error counters: link duty, MMC rx CRC/alignment, symbol errors |
 | `linkmon [secs]` | per-second link/energy duty, edges, up/down runs, reg 31 and BCR |
-| `loopback [mac\|phy\|off] [count]` | internal loopback, compare returned frames byte for byte |
+| `loopback [mac\|phy\|phy10\|off] [count]` | internal loopback (MAC, PHY 100M or PHY 10M), compare returned frames byte for byte |
 | `anprobe [secs]` | restart autoneg advertising 100M full only, log BMSR/LPA/reg 6 |
 | `arp ip` | send one ARP request and wait for a reply |
 | `link [0\|1]` | stop or start the automatic PHY bring-up |
