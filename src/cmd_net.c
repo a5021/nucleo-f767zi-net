@@ -473,7 +473,7 @@ static void udp_rate_line(const char *tag, uint32_t frames, uint32_t bytes,
 int cmd_udprate(int argc, char **argv)
 {
     static const char *usage =
-        "usage: udprate tx a.b.c.d [port] [secs]\r\n"
+        "usage: udprate tx host [port] [secs]\r\n"
         "       udprate rx [port] [secs]\r\n";
     uint16_t port = 5001;
     unsigned secs = 5;
@@ -485,7 +485,7 @@ int cmd_udprate(int argc, char **argv)
 
     if (argv[1][0] == 't' && argv[1][1] == 'x' && argv[1][2] == 0) {
         uint8_t ip[4];
-        if (argc < 3 || parse_ip(argv[2], ip) != 0) {
+        if (argc < 3 || parse_host(argv[2], ip) != 0) {
             uart_puts(usage);
             return 1;
         }
@@ -769,10 +769,10 @@ int cmd_lldp(int argc, char **argv)
 
 int cmd_arpscan(int argc, char **argv)
 {
-    static const char *usage = "usage: arpscan a.b.c.d [count] [ms]\r\n";
+    static const char *usage = "usage: arpscan host [count] [ms]\r\n";
     uint8_t first[4];
 
-    if (argc < 2 || parse_ip(argv[1], first) != 0) {
+    if (argc < 2 || parse_host(argv[1], first) != 0) {
         uart_puts(usage);
         return 1;
     }
@@ -840,8 +840,8 @@ static int parse_mac(const char *s, uint8_t out[6])
 int cmd_wol(int argc, char **argv)
 {
     static const char *usage =
-        "usage: wol aa:bb:cc:dd:ee:ff [ip] [port] [count]\r\n"
-        "       ip defaults to 255.255.255.255 (broadcast)\r\n";
+        "usage: wol aa:bb:cc:dd:ee:ff [host] [port] [count]\r\n"
+        "       host defaults to 255.255.255.255 (broadcast)\r\n";
     uint8_t mac[6];
     uint8_t dst[4] = { 255, 255, 255, 255 };
 
@@ -849,7 +849,7 @@ int cmd_wol(int argc, char **argv)
         uart_puts(usage);
         return 1;
     }
-    if (argc >= 3 && parse_ip(argv[2], dst) != 0) {
+    if (argc >= 3 && parse_host(argv[2], dst) != 0) {
         uart_puts(usage);
         return 1;
     }
@@ -887,7 +887,7 @@ int cmd_dns(int argc, char **argv)
         uart_puts(usage);
         return 1;
     }
-    if (argc >= 3 && parse_ip(argv[2], server) != 0) {
+    if (argc >= 3 && parse_host(argv[2], server) != 0) {
         uart_puts(usage);
         return 1;
     }
@@ -947,9 +947,9 @@ int cmd_sntp(int argc, char **argv)
     const uint8_t *me = net_ip();
     uint8_t server[4] = { me[0], me[1], me[2], 1 };
 
-    if (argc >= 2 && parse_ip(argv[1], server) != 0) {
+    if (argc >= 2 && parse_host(argv[1], server) != 0) {
         uart_puts("usage: sntp [server]\r\n"
-                  "       server is an IP; most routers serve ntp, this one\r\n"
+                  "       server is a host name or IP; most routers serve ntp, this one\r\n"
                   "       may not, try 216.239.35.0 or 162.159.200.1\r\n");
         return 1;
     }
@@ -1044,12 +1044,12 @@ static int tftp_report(int rc, uint16_t err_code, const char *err_msg,
 int cmd_tftp(int argc, char **argv)
 {
     static const char *usage =
-        "usage: tftp get <server ip> <file> [port]\r\n"
-        "       tftp put <server ip> <file> <text...>\r\n"
+        "usage: tftp get <server> <file> [port]\r\n"
+        "       tftp put <server> <file> <text...>\r\n"
         "       get prints the file ('.' for non-printable bytes)\r\n";
     uint8_t server[4];
 
-    if (argc < 4 || parse_ip(argv[2], server) != 0) {
+    if (argc < 4 || parse_host(argv[2], server) != 0) {
         uart_puts(usage);
         return 1;
     }
@@ -1557,8 +1557,8 @@ int cmd_udpsend(int argc, char **argv)
     uint8_t ip[4];
     static char text[1024];
 
-    if (argc < 4 || parse_ip(argv[1], ip) != 0) {
-        uart_puts("usage: udpsend a.b.c.d port text...\r\n");
+    if (argc < 4 || parse_host(argv[1], ip) != 0) {
+        uart_puts("usage: udpsend host port text...\r\n");
         return 1;
     }
     unsigned port = decarg(argv[2]);
@@ -1956,8 +1956,8 @@ int cmd_sniff(int argc, char **argv)
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         if (word_is(a, "host")) {
-            if (i + 1 >= argc || parse_ip(argv[++i], host) != 0) {
-                uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host a.b.c.d] [port N]\r\n");
+            if (i + 1 >= argc || parse_host(argv[++i], host) != 0) {
+                uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host name|ip] [port N]\r\n");
                 return 1;
             }
             have_host = 1;
@@ -1968,7 +1968,7 @@ int cmd_sniff(int argc, char **argv)
             else
                 p = decarg(argv[++i]);
             if (p == 0 || p > 65535u) {
-                uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host a.b.c.d] [port N]\r\n");
+                uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host name|ip] [port N]\r\n");
                 return 1;
             }
             want_port = (uint16_t)p;
@@ -1978,7 +1978,7 @@ int cmd_sniff(int argc, char **argv)
                    word_is(a, "tcp") || word_is(a, "udp")) {
             filter = a;
         } else {
-            uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host a.b.c.d] [port N]\r\n");
+            uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host name|ip] [port N]\r\n");
             return 1;
         }
     }
@@ -1995,7 +1995,7 @@ int cmd_sniff(int argc, char **argv)
         f_ip = 1;
     }
     if (!f_arp && !f_ip) {
-        uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host a.b.c.d] [port N]\r\n");
+        uart_puts("usage: sniff [secs] [all|arp|ip|icmp|tcp|udp] [host name|ip] [port N]\r\n");
         return 1;
     }
 
@@ -2407,8 +2407,8 @@ int cmd_arp(int argc, char **argv)
         arp_dump_cache();
         return 0;
     }
-    if (parse_ip(argv[1], ip) != 0) {
-        uart_puts("usage: arp [ip|-a]\r\n");
+    if (parse_host(argv[1], ip) != 0) {
+        uart_puts("usage: arp [host|-a]\r\n");
         return 1;
     }
 

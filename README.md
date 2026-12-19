@@ -55,23 +55,23 @@ Network commands:
 | `tdr` | TDR cable test: open/short per pair, distance is coarse (±5 m, 0 below resolution) |
 | `ping host [count]` | ICMP echo requests (host name resolved through DNS), one silent retry per packet |
 | `traceroute host [max hops]` | ICMP traceroute: increasing TTL, ICMP time-exceeded quotes the probe |
-| `sniff [secs] [all\|arp\|ip\|icmp\|tcp\|udp] [host a.b.c.d] [port N]` | passive frame printer for incoming traffic, first 200 matching frames |
+| `sniff [secs] [all\|arp\|ip\|icmp\|tcp\|udp] [host name|ip] [port N]` | passive frame printer for incoming traffic, first 200 matching frames |
 | `tcping host port [count]` | open a TCP port (SYN), report open/refused/timeout, close with RST |
 | `tcpscan host first[-last] [timeout_ms]` | scan a TCP port range (default 300 ms, max 1024 ports), print open and a summary |
 | `tcprate tx\|rx host port [secs]` | TCP throughput against a PC sink/source (4 KB send window, 512 B MSS, default 5 s) |
 | `mtr host [rounds] [max_hops]` | per-hop ICMP loss and RTT statistics (default 5 rounds, 30 hops) |
-| `udprate tx ip [port] [secs]` / `udprate rx [port] [secs]` | UDP throughput, 1472-byte datagrams, payload Mbit/s |
+| `udprate tx host [port] [secs]` / `udprate rx [port] [secs]` | UDP throughput, 1472-byte datagrams, payload Mbit/s |
 | `lldp [secs]` | show LLDP from the switch: chassis, port, system name, VLAN |
-| `arpscan a.b.c.d [count] [ms]` | find hosts by ARP replies, print IP and MAC |
-| `wol mac [ip] [port] [count]` | send a Wake-on-LAN magic packet (UDP, default 255.255.255.255:9) |
+| `arpscan host [count] [ms]` | find hosts by ARP replies, print IP and MAC |
+| `wol mac [host] [port] [count]` | send a Wake-on-LAN magic packet (UDP, default 255.255.255.255:9) |
 | `dns name [server] [port]` | resolve a name to an IPv4 address over UDP/53 |
 | `sntp [server]` | read the UTC time from an SNTP server (UDP/123) |
 | `dhcp` | DISCOVER/REQUEST a lease and apply address, mask, gateway, DNS |
-| `tftp get ip file [port]` / `tftp put ip file text...` | TFTP client (RFC 1350, octet): get prints the file plus an FNV-1a hash, put uploads the argument text |
+| `tftp get host file [port]` / `tftp put host file text...` | TFTP client (RFC 1350, octet): get prints the file plus an FNV-1a hash, put uploads the argument text |
 | `tcpecho host port [text...]` | one TCP connection to an echo server: send text, print the echo, load with 512-byte segments |
 | `httpget host [port] [path]` | HTTP/1.0 GET, prints headers and body, reports the status code, size and FNV-1a |
 | `httppost host [port] path [text...]` | HTTP/1.0 POST with a text body (up to 511 bytes), response as for GET |
-| `udpsend ip port text...` | send one UDP datagram (local port 5304) |
+| `udpsend host port text...` | send one UDP datagram (local port 5304) |
 | `udplisten [port] [secs] [bg]` | print incoming UDP datagrams on a port (default 5001, 5 s); `bg` binds a background socket |
 | `tcpserve [port] [secs] [bg]` | passive TCP echo server, accepts one connection (default 5000, 15 s); `bg` serves in the background |
 | `netstat` | interface, frame/ARP/ICMP counters, ARP table and socket table (background TCP/UDP sockets) |
@@ -79,7 +79,7 @@ Network commands:
 | `linkmon [secs]` | per-second link/energy duty, edges, up/down runs, reg 31 and BCR |
 | `loopback [mac\|phy\|phy10\|off] [count]` | internal loopback (MAC, PHY 100M or PHY 10M), compare returned frames byte for byte |
 | `anprobe [secs]` | restart autoneg advertising 100M full only, log BMSR/LPA/reg 6 |
-| `arp [ip]` / `arp -a` | send one ARP request and wait for a reply, or show the ARP cache with TTL |
+| `arp [host]` / `arp -a` | send one ARP request and wait for a reply, or show the ARP cache with TTL |
 | `link [0\|1]` | stop or start the automatic PHY bring-up |
 | `linkstat` | PHY link duty cycle over 3 s |
 | `mdioscan [n]` | re-read PHY id/BMCR n thousand times, count mismatches |
