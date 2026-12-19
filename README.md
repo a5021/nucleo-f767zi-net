@@ -85,7 +85,7 @@ Network commands:
 | `mac fes dm` | force PHY and MAC speed/duplex together (e.g. `1 0` = 100M half) |
 | `sweep` | try every PHY speed/duplex with a matching MAC |
 | `anmon [secs]` | count autoneg pages received |
-| `rxpin`, `pins` | edge counts and levels of the RMII receive pins |
+| `rxpin`, `pins [step_ms] [secs]` | edge counts/levels of the RMII receive pins; `pins` with args samples PA7 (`CRS_DV`) at the given interval |
 | `refclk [ms]` | measure the 50 MHz RMII REF_CLK (PA1, TIM2 external clock) |
 
 ## Status

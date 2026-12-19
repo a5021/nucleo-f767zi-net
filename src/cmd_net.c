@@ -2083,8 +2083,8 @@ int cmd_arp(int argc, char **argv)
 }
 int cmd_pins(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    uint32_t step = (argc >= 2) ? decarg(argv[1]) : 0u;
+    uint32_t secs = (argc >= 3) ? decarg(argv[2]) : 1u;
 
     uint32_t a_moder = REG32(0x40020000u), a_pupdr = REG32(0x4002000Cu);
     uint32_t c_moder = REG32(0x40020800u), c_pupdr = REG32(0x4002080Cu);
@@ -2094,16 +2094,34 @@ int cmd_pins(int argc, char **argv)
     REG32(0x40020800u) &= ~((3u << 8) | (3u << 10));
     REG32(0x4002080Cu) &= ~((3u << 8) | (3u << 10));
 
-    unsigned a7 = 0, c4 = 0, c5 = 0;
-    for (int i = 0; i < 400; i++) {
-        uint32_t c = REG32(0x40020810u);
-        uint32_t a = REG32(0x40020010u);
-        a7 += (a >> 7) & 1u;
-        c4 += (c >> 4) & 1u;
-        c5 += (c >> 5) & 1u;
+    if (step) {
+        uint32_t t0 = g_ms, next = t0, n = 0, hi = 0, edges = 0;
+        uint32_t prev = (REG32(0x40020010u) >> 7) & 1u;
+        if (!secs)
+            secs = 1u;
+        while (g_ms - t0 < secs * 1000u) {
+            if ((int32_t)(g_ms - next) >= 0) {
+                uint32_t v = (REG32(0x40020010u) >> 7) & 1u;
+                if (v != prev) { edges++; prev = v; }
+                hi += v; n++;
+                next += step;
+            }
+        }
+        uart_printf("PA7(CRS_DV) step %u ms: %u/%u high, %u edges in %u ms\r\n",
+                    (unsigned)step, (unsigned)hi, (unsigned)n,
+                    (unsigned)edges, (unsigned)(g_ms - t0));
+    } else {
+        unsigned a7 = 0, c4 = 0, c5 = 0;
+        for (int i = 0; i < 400; i++) {
+            uint32_t c = REG32(0x40020810u);
+            uint32_t a = REG32(0x40020010u);
+            a7 += (a >> 7) & 1u;
+            c4 += (c >> 4) & 1u;
+            c5 += (c >> 5) & 1u;
+        }
+        uart_printf("PA7(CRS_DV)=%u/400  PC4(RXD0)=%u/400  PC5(RXD1)=%u/400\r\n",
+                    a7, c4, c5);
     }
-    uart_printf("PA7(CRS_DV)=%u/400  PC4(RXD0)=%u/400  PC5(RXD1)=%u/400\r\n",
-                a7, c4, c5);
 
     REG32(0x40020000u) = a_moder;
     REG32(0x4002000Cu) = a_pupdr;
