@@ -82,7 +82,7 @@ Network commands:
 | `flapfix [0\|1]` | restart the PHY link after a 3 s receive stall (off: measured harmful) |
 | `rxrate [secs]` | frames received per second |
 | `modesweep` | 15 s per PHY mode: link duty and frames |
-| `mac fes dm` | force MAC speed/duplex from the console |
+| `mac fes dm` | force PHY and MAC speed/duplex together (e.g. `1 0` = 100M half) |
 | `sweep` | try every PHY speed/duplex with a matching MAC |
 | `anmon [secs]` | count autoneg pages received |
 | `rxpin`, `pins` | edge counts and levels of the RMII receive pins |

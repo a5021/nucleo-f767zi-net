@@ -112,7 +112,7 @@ static void pin_af11(uint32_t base, unsigned pin)
                           | (11u << ((pin - 8) * 4));
 }
 
-/* PHY soft reset, then forced 100M full duplex. This unit's PHY never
+/* PHY soft reset, then forced 100M half duplex. This unit's PHY never
  * decodes an FLP page (the 10BASE-T analog path used by auto-negotiation
  * and by 10BASE-T is not working), so auto-negotiation is not attempted. */
 static int phy_start(void)

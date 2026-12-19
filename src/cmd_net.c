@@ -1359,13 +1359,14 @@ int cmd_anprobe(int argc, char **argv)
         secs = 10u;
 
     eth_link_auto = 0;
-    mdio_write(0, 4, 0x0100);          /* advertise 100M full duplex only */
+    mdio_write(0, 4, 0x0101);          /* 100M full + selector 00001 */
     mdio_write(0, 0, 0x3300);          /* autoneg on + restart */
 
     uart_puts("anprobe: advertising 100M full only\r\n");
     uart_puts("  t bmcr   bmsr   lpa    exp    link an cplt\r\n");
     for (unsigned s = 0; s < secs; s++) {
         uint16_t bmcr = mdio_read(0, 0);
+        (void)mdio_read(0, 1);
         uint16_t bmsr = mdio_read(0, 1);
         uint16_t lpa = mdio_read(0, 5);
         uint16_t exp = mdio_read(0, 6);
@@ -2170,6 +2171,29 @@ static void mac_speed(int speed100, int full)
     REG32(0x40028000u) = cfg;
 }
 
+/* Link status is latched-low in BMSR: read twice for the live level. */
+static int phy_link_bit(void)
+{
+    (void)mdio_read(0, 1);
+    return (mdio_read(0, 1) & 0x0004u) != 0;
+}
+
+/* After auto-negotiation completes, set the MAC to the resolved speed and
+ * duplex reported by PSCSR HCDSPEED. Returns 1 when it was applied. */
+static int mac_follow_hcdspeed(void)
+{
+    uint16_t st = mdio_read(0, 31);
+    if (!(st & 0x1000u))                /* autoneg not done */
+        return 0;
+    switch ((st >> 2) & 7u) {
+    case 1: mac_speed(0, 0); return 1;  /* 10M half */
+    case 5: mac_speed(0, 1); return 1;  /* 10M full */
+    case 2: mac_speed(1, 0); return 1;  /* 100M half */
+    case 6: mac_speed(1, 1); return 1;  /* 100M full */
+    default: return 0;
+    }
+}
+
 int cmd_sweep(int argc, char **argv)
 {
     (void)argc;
@@ -2187,7 +2211,9 @@ int cmd_sweep(int argc, char **argv)
 
     for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
         uint32_t r0, d0, t0, e0, r1, d1, t1, e1;
+        int is_an = (t[i].bmcr & 0x1000u) != 0;
 
+        REG32(0x40028000u) = 0;        /* stop MAC while the PHY changes */
         eth_stats(&r0, &d0, &t0, &e0);
 
         mdio_write(0, 18, 0x60E0);
@@ -2197,15 +2223,23 @@ int cmd_sweep(int argc, char **argv)
                 break;
         mdio_write(0, 4, 0x01E1);
         mdio_write(0, 0, t[i].bmcr);
-        mac_speed(t[i].s100, t[i].full);
+        if (!is_an)
+            mac_speed(t[i].s100, t[i].full);
 
-        uint32_t w = g_ms;
-        while (g_ms - w < 3500u)
+        uint32_t w = g_ms, poll = 0;
+        while (g_ms - w < 3500u) {
+            if (is_an && (!poll || g_ms - poll >= 50u)) {
+                poll = g_ms;
+                mac_follow_hcdspeed();
+            }
             net_poll();
+        }
 
         eth_stats(&r1, &d1, &t1, &e1);
+        int link = phy_link_bit();
         uart_printf("%-9s bmsr %04x reg31 %04x  rx +%u  frames %u/%u\r\n",
-                    t[i].name, mdio_read(0, 1), mdio_read(0, 31),
+                    t[i].name, (uint16_t)(mdio_read(0, 1) | (link ? 4 : 0)),
+                    mdio_read(0, 31),
                     (unsigned)(r1 - r0), (unsigned)r1, (unsigned)d1);
     }
     return 0;
@@ -2214,13 +2248,15 @@ int cmd_mac(int argc, char **argv)
 {
     int fes = (argc > 1 && argv[1][0] == '1');
     int dm = (argc > 2 && argv[2][0] == '1');
-    uint32_t cfg = (1u << 3) | (1u << 2);
-    if (fes)
-        cfg |= (1u << 14);
-    if (dm)
-        cfg |= (1u << 11);
-    REG32(0x40028000u) = cfg;
-    uart_printf("mac %s %s-duplex\r\n", fes ? "100M" : "10M", dm ? "full" : "half");
+
+    eth_link_auto = 0;
+    REG32(0x40028000u) = 0;
+    mdio_init();
+    /* Set the PHY and the MAC together, otherwise the two disagree. */
+    mdio_write(0, 0, fes ? (dm ? 0x2100 : 0x2000) : (dm ? 0x0100 : 0x0000));
+    mac_speed(fes, dm);
+    uart_printf("mac+phy %s %s-duplex\r\n", fes ? "100M" : "10M",
+                dm ? "full" : "half");
     return 0;
 }
 int cmd_linkstat(int argc, char **argv)
@@ -2295,6 +2331,7 @@ int cmd_mdioscan(int argc, char **argv)
         if (mdio_read(0, 2) != id1) bad1++;
         if (mdio_read(0, 3) != id2) bad2++;
         if (mdio_read(0, 0) != bmcr) bad0++;
+        (void)mdio_read(0, 1);
         if (mdio_read(0, 1) & 0x0004u) up++;
     }
 
@@ -2318,13 +2355,11 @@ int cmd_modesweep(int argc, char **argv)
     eth_link_auto = 0;
 
     for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
-        uint32_t cfg = (1u << 3) | (1u << 2);
         unsigned up = 0, n = 0, edges = 0, frames = 0;
         int prev = -1;
+        int is_an = (t[i].bmcr & 0x1000u) != 0;
 
-        if (t[i].s100) cfg |= (1u << 14);
-        if (t[i].full) cfg |= (1u << 11);
-
+        REG32(0x40028000u) = 0;        /* stop MAC while the PHY changes */
         mdio_write(0, 18, 0x60E0);
         mdio_write(0, 0, 0x8000);
         for (uint32_t k = g_ms; g_ms - k < 50u;)
@@ -2332,11 +2367,16 @@ int cmd_modesweep(int argc, char **argv)
                 break;
         mdio_write(0, 4, 0x01E1);
         mdio_write(0, 0, t[i].bmcr);
-        REG32(0x40028000u) = cfg;
+        if (!is_an)
+            mac_speed(t[i].s100, t[i].full);
 
-        uint32_t t0 = g_ms;
+        uint32_t t0 = g_ms, poll = 0;
         while (g_ms - t0 < 15000u) {
-            int v = (mdio_read(0, 1) & 0x0004u) ? 1 : 0;
+            if (is_an && (!poll || g_ms - poll >= 50u)) {
+                poll = g_ms;
+                mac_follow_hcdspeed();
+            }
+            int v = phy_link_bit();
             if (v) up++;
             if (prev >= 0 && v != prev) edges++;
             prev = v;

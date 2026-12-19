@@ -152,7 +152,7 @@ const cmd_t cmd_table[] = {
     {"link", "link [0|1]", "stop or start the automatic PHY bring-up", cmd_link},
     {"anmon", "anmon [secs]", "count autoneg pages received (MDIO only)", cmd_anmon},
     {"sweep", "sweep", "try every PHY speed/duplex with a matching MAC", cmd_sweep},
-    {"mac", "mac <fes> <dm>", "force MAC speed/duplex (100M/full = 1 1)", cmd_mac},
+    {"mac", "mac <fes> <dm>", "force PHY and MAC speed/duplex (100M/full = 1 1)", cmd_mac},
     {"linkstat", "linkstat", "measure PHY link duty cycle for 3 s", cmd_linkstat},
     {"rxrate", "rxrate [secs]", "count received frames for N seconds (DMA only)", cmd_rxrate},
     {"mdioscan", "mdioscan [n]", "re-read PHY id/BMCR n thousand times, count mismatches", cmd_mdioscan},
