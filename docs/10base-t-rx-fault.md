@@ -324,15 +324,12 @@ in `C:\Users\mr.smith\AppData\Local\Temp\opencode\` (`recheck_10m.py`,
 
 ## Current state
 
-The board is forced to 10M full (`BMCR=0x0100`, `SCSIR=0xA00B` MDIX,
-`XPOL=0`) and currently reports 10M link up (`BMSR=0x780D`,
-`MCSR=0x0002`), with `CRS_DV=400/400`, `RXD0/RXD1=0/0`, and `rx 0`. The PC
-adapter remains forced to 10 Mbps full duplex. Firmware was rebuilt and
-flashed with the `pins [step_ms] [secs]` diagnostic extension (commit not
-yet made); host tests still pass (`make host-test`). Temporary test scripts
-are in `C:\Users\mr.smith\AppData\Local\Temp\opencode\`
-(`time_resolved.py`, `recheck_controls.py`, `cold_boot_read.py`,
-`cold_boot_wol2.py`, `monitor_unplug.py`, `monitor_unplug_fast.py`).
+Board returned to the network switch at forced 100M half duplex
+(`BMCR=0x2000`, `SCSIR=0x800B`, link up, `reg31=0x0048`). `dhcp` obtained
+`192.168.64.212/24`, gateway/DNS `192.168.64.1`; host ping to the board
+succeeds (TTL=64). Firmware includes the `pins [step_ms] [secs]` diagnostic
+extension; host tests pass (`make host-test`). Temporary test scripts remain
+in `C:\Users\mr.smith\AppData\Local\Temp\opencode\`.
 
 ## Search terms
 
