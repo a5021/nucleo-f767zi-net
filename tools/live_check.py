@@ -299,6 +299,123 @@ def main():
         check('tcpserve', 'served 1 connection' in out and
               res.get('value') == b'hello tcpserve!', (out, res))
 
+        c.cmd('ping %s 1' % GW, 2.0)
+        out = c.cmd('arp -a', 0.4)
+        check('arp -a', GW in out and 'ttl' in out, out)
+
+        out = c.cmd('mtr %s 2 5' % GW, 4.5)
+        check('mtr', 'mtr: reached' in out and GW in out and 'loss' in out, out)
+
+        scan_state = {}
+
+        def scan_srv():
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(('0.0.0.0', 4335))
+            s.listen(1)
+            s.settimeout(5)
+            try:
+                c2, _ = s.accept()
+                c2.close()
+            except Exception as e:
+                scan_state['err'] = repr(e)
+            s.close()
+
+        th = threading.Thread(target=scan_srv, daemon=True)
+        th.start()
+        time.sleep(0.2)
+        out = c.cmd('tcpscan %s 4335-4336 300' % PC, 2.5)
+        th.join(2)
+        check('tcpscan', ':4335' in out and 'open 1' in out, out)
+
+        tx_state = {}
+
+        def rate_sink():
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(('0.0.0.0', 4337))
+            s.listen(1)
+            s.settimeout(5)
+            try:
+                c2, _ = s.accept()
+                c2.settimeout(1)
+                n = 0
+                while True:
+                    try:
+                        d = c2.recv(65536)
+                    except socket.timeout:
+                        break
+                    if not d:
+                        break
+                    n += len(d)
+                c2.close()
+                tx_state['n'] = n
+            except Exception as e:
+                tx_state['err'] = repr(e)
+            s.close()
+
+        th = threading.Thread(target=rate_sink, daemon=True)
+        th.start()
+        time.sleep(0.2)
+        out = c.cmd('tcprate tx %s 4337 1' % PC, 3.5)
+        th.join(2)
+        check('tcprate tx', 'tcprate tx:' in out and
+              tx_state.get('n', 0) > 4096 and 'Mbit/s' in out,
+              (out, tx_state))
+
+        def rate_source():
+            s = socket.socket()
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(('0.0.0.0', 4338))
+            s.listen(1)
+            s.settimeout(5)
+            try:
+                c2, _ = s.accept()
+                left = 100000
+                block = b'R' * 512
+                while left > 0:
+                    n = 512 if left > 512 else left
+                    c2.sendall(block[:n])
+                    left -= n
+                try:
+                    c2.shutdown(socket.SHUT_WR)
+                except Exception:
+                    pass
+                time.sleep(0.2)
+                c2.close()
+            except Exception:
+                pass
+            s.close()
+
+        th = threading.Thread(target=rate_source, daemon=True)
+        th.start()
+        time.sleep(0.2)
+        out = c.cmd('tcprate rx %s 4338 2' % PC, 4.0)
+        th.join(3)
+        check('tcprate rx', 'tcprate rx: 100000 B' in out and
+              'Mbit/s' in out, out)
+
+        out = c.cmd('tcpserve 5010 8 bg', 0.5)
+        c.cmd('udplisten 5011 8 bg', 0.5)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.sendto(b'bg udp', (BOARD, 5011))
+        s.close()
+        time.sleep(0.3)
+        ns = c.cmd('netstat', 0.5)
+        check('netstat sockets', ':5010' in ns and ':5011' in ns and
+              'LISTEN' in ns and 'UDP' in ns, (out, ns))
+
+        def udp_filter():
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for _ in range(2):
+                s.sendto(b'filter me', (BOARD, 5012))
+                time.sleep(0.1)
+            s.close()
+
+        out, _ = run_with_trigger(c, 'sniff 2 udp host %s port 5012' % PC,
+                                  3.2, udp_filter, delay=0.4)
+        check('sniff filter', 'UDP' in out and ':5012' in out, out)
+
         def ping_board():
             subprocess.run(['ping', '-n', '3', '-w', '400', BOARD],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

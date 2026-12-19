@@ -1158,6 +1158,251 @@ int net_tcp_echo_srv(uint16_t port, uint32_t duration_ms,
     return (int)conns;
 }
 
+/* ---- small background socket table + services ----------------------- */
+
+#define NET_SOCK_MAX 8u
+struct net_sock {
+    uint8_t used;
+    uint8_t proto;
+    uint8_t state;
+    uint8_t rip[4];
+    uint16_t lport, rport;
+    uint32_t rx_bytes, tx_bytes;
+    uint32_t expires;
+};
+static struct net_sock socks[NET_SOCK_MAX];
+
+struct bg_tcp_echo {
+    int active;
+    int connected;
+    uint16_t port;
+    struct net_sock *sk;
+    uint8_t pmac[6];
+    uint8_t pip[4];
+    uint16_t pport;
+    uint32_t srv_seq, cli_next;
+    uint32_t last_seq, last_len;
+    uint8_t last[TCP_MSS];
+    int have_last;
+};
+static struct bg_tcp_echo bg_tcp;
+
+static struct net_sock *sock_alloc(uint8_t proto, uint16_t lport,
+                                   uint32_t expires)
+{
+    for (unsigned i = 0; i < NET_SOCK_MAX; i++) {
+        if (!socks[i].used) {
+            struct net_sock *s = &socks[i];
+            s->used = 1;
+            s->proto = proto;
+            s->state = (proto == NET_SOCK_PROTO_UDP) ?
+                       NET_SOCK_STATE_UDP : NET_SOCK_STATE_LISTEN;
+            for (int k = 0; k < 4; k++)
+                s->rip[k] = 0;
+            s->lport = lport;
+            s->rport = 0;
+            s->rx_bytes = s->tx_bytes = 0;
+            s->expires = expires;
+            return s;
+        }
+    }
+    return 0;
+}
+
+static void sock_expire(void)
+{
+    for (unsigned i = 0; i < NET_SOCK_MAX; i++) {
+        struct net_sock *s = &socks[i];
+        if (!s->used || (int32_t)(s->expires - g_ms) > 0)
+            continue;
+        if (bg_tcp.active && bg_tcp.sk == s) {
+            bg_tcp.active = 0;
+            bg_tcp.connected = 0;
+            bg_tcp.sk = 0;
+        }
+        s->used = 0;
+    }
+}
+
+unsigned net_sock_table(struct net_sock_info *out, unsigned max)
+{
+    unsigned n = 0;
+    sock_expire();
+    for (unsigned i = 0; i < NET_SOCK_MAX && n < max; i++) {
+        struct net_sock *s = &socks[i];
+        if (!s->used)
+            continue;
+        struct net_sock_info *o = &out[n++];
+        o->proto = s->proto;
+        o->state = s->state;
+        for (int k = 0; k < 4; k++)
+            o->rip[k] = s->rip[k];
+        o->lport = s->lport;
+        o->rport = s->rport;
+        o->rx_bytes = s->rx_bytes;
+        o->tx_bytes = s->tx_bytes;
+        int32_t ttl = (int32_t)(s->expires - g_ms);
+        o->ttl_ms = ttl > 0 ? (uint32_t)ttl : 0;
+    }
+    return n;
+}
+
+int net_udp_listen_bg(uint16_t port, uint32_t duration_ms)
+{
+    sock_expire();
+    if (!sock_alloc(NET_SOCK_PROTO_UDP, port, g_ms + duration_ms))
+        return -1;
+    return 0;
+}
+
+int net_tcp_echo_bg(uint16_t port, uint32_t duration_ms)
+{
+    sock_expire();
+    if (bg_tcp.active)
+        return -1;
+    struct net_sock *s = sock_alloc(NET_SOCK_PROTO_TCP, port,
+                                    g_ms + duration_ms);
+    if (!s)
+        return -1;
+    memset(&bg_tcp, 0, sizeof bg_tcp);
+    bg_tcp.active = 1;
+    bg_tcp.port = port;
+    bg_tcp.sk = s;
+    return 0;
+}
+
+static void bg_tcp_input(const uint8_t *ip, uint32_t ihl, uint32_t l4)
+{
+    if (!bg_tcp.active || l4 < 20u)
+        return;
+    const uint8_t *t = ip + ihl;
+    uint32_t thl = (uint32_t)(t[12] >> 4) * 4u;
+    if (thl < 20u || l4 < thl)
+        return;
+    uint16_t dport = rd16(t + 2);
+    if (dport != bg_tcp.port)
+        return;
+    uint16_t from = rd16(t);
+    uint8_t flags = t[13];
+    uint32_t seq = rd32(t + 4);
+    const uint8_t *data = t + thl;
+    uint32_t dlen = l4 - thl;
+    struct net_sock *sk = bg_tcp.sk;
+
+    if (flags & TCP_RST) {
+        bg_tcp.connected = 0;
+        bg_tcp.have_last = 0;
+        if (sk) {
+            sk->state = NET_SOCK_STATE_LISTEN;
+            for (int k = 0; k < 4; k++)
+                sk->rip[k] = 0;
+            sk->rport = 0;
+        }
+        return;
+    }
+    if (flags & TCP_SYN) {
+        if (!bg_tcp.connected) {
+            ip_cpy(bg_tcp.pip, &ip[12]);
+            for (int k = 0; k < 6; k++)
+                bg_tcp.pmac[k] = rx_frame[6 + k];
+            bg_tcp.pport = from;
+            bg_tcp.srv_seq = 0x30000000u + g_ms;
+            bg_tcp.cli_next = seq + 1u;
+            bg_tcp.connected = 1;
+            bg_tcp.have_last = 0;
+            if (sk) {
+                sk->state = NET_SOCK_STATE_ESTABLISHED;
+                ip_cpy(sk->rip, bg_tcp.pip);
+                sk->rport = from;
+                sk->rx_bytes = sk->tx_bytes = 0;
+            }
+            tcp_seg_raw(bg_tcp.pmac, bg_tcp.pip, bg_tcp.port, bg_tcp.pport,
+                        bg_tcp.srv_seq, bg_tcp.cli_next, TCP_SYN | TCP_ACK,
+                        0, 0);
+            bg_tcp.srv_seq++;
+        }
+        return;
+    }
+    if (!bg_tcp.connected || !ip_eq(&ip[12], bg_tcp.pip) ||
+        from != bg_tcp.pport)
+        return;
+
+    if (flags & TCP_FIN) {
+        if (seq == bg_tcp.cli_next)
+            bg_tcp.cli_next += dlen + 1u;
+        else if (seq + dlen == bg_tcp.cli_next)
+            bg_tcp.cli_next += 1u;
+        tcp_seg_raw(bg_tcp.pmac, bg_tcp.pip, bg_tcp.port, bg_tcp.pport,
+                    bg_tcp.srv_seq, bg_tcp.cli_next, TCP_ACK, 0, 0);
+        tcp_seg_raw(bg_tcp.pmac, bg_tcp.pip, bg_tcp.port, bg_tcp.pport,
+                    bg_tcp.srv_seq, bg_tcp.cli_next, TCP_FIN | TCP_ACK,
+                    0, 0);
+        bg_tcp.srv_seq++;
+        bg_tcp.connected = 0;
+        bg_tcp.have_last = 0;
+        if (sk) {
+            sk->state = NET_SOCK_STATE_LISTEN;
+            for (int k = 0; k < 4; k++)
+                sk->rip[k] = 0;
+            sk->rport = 0;
+        }
+        return;
+    }
+    if (dlen) {
+        if (seq == bg_tcp.cli_next) {
+            if (sk)
+                sk->rx_bytes += dlen;
+            bg_tcp.cli_next += dlen;
+            uint32_t off = 0;
+            while (off < dlen) {
+                uint32_t n = dlen - off > TCP_MSS ? TCP_MSS : dlen - off;
+                bg_tcp.last_seq = bg_tcp.srv_seq;
+                bg_tcp.last_len = n;
+                if (n <= sizeof bg_tcp.last)
+                    memcpy(bg_tcp.last, data + off, n);
+                bg_tcp.have_last = 1;
+                tcp_seg_raw(bg_tcp.pmac, bg_tcp.pip, bg_tcp.port,
+                            bg_tcp.pport, bg_tcp.srv_seq, bg_tcp.cli_next,
+                            TCP_PSH | TCP_ACK, data + off, n);
+                bg_tcp.srv_seq += n;
+                if (sk)
+                    sk->tx_bytes += n;
+                off += n;
+            }
+        } else {
+            tcp_seg_raw(bg_tcp.pmac, bg_tcp.pip, bg_tcp.port, bg_tcp.pport,
+                        bg_tcp.srv_seq, bg_tcp.cli_next, TCP_ACK, 0, 0);
+        }
+        return;
+    }
+    if (bg_tcp.have_last && (int32_t)(rd32(t + 8) - bg_tcp.srv_seq) < 0)
+        tcp_seg_raw(bg_tcp.pmac, bg_tcp.pip, bg_tcp.port, bg_tcp.pport,
+                    bg_tcp.last_seq, bg_tcp.cli_next, TCP_PSH | TCP_ACK,
+                    bg_tcp.last, bg_tcp.last_len);
+}
+
+static void bg_ip_input(const uint8_t *ip, uint32_t ihl, uint32_t l4)
+{
+    if (ihl < 20u)
+        return;
+    if (ip[9] == 17u && l4 >= 8u) {
+        const uint8_t *u = ip + ihl;
+        uint16_t dport = rd16(u + 2);
+        for (unsigned i = 0; i < NET_SOCK_MAX; i++) {
+            struct net_sock *s = &socks[i];
+            if (s->used && s->proto == NET_SOCK_PROTO_UDP &&
+                s->state == NET_SOCK_STATE_UDP && s->lport == dport) {
+                s->rx_bytes += l4 - 8u;
+                ip_cpy(s->rip, &ip[12]);
+                s->rport = rd16(u);
+                break;
+            }
+        }
+    } else if (ip[9] == 6u) {
+        bg_tcp_input(ip, ihl, l4);
+    }
+}
+
 /* Simplified HTTP/1.0 GET: the connection is closed by the server after
  * the response, so the body is read until FIN. */
 struct http_sink_ctx {
@@ -2400,6 +2645,7 @@ int net_tftp_put(const uint8_t server[4], const char *filename, uint16_t dport,
 
 void net_poll(void)
 {
+    sock_expire();
     for (int budget = 0; budget < 8; budget++) {
         int len = eth_recv(rx_frame, FRAME_MAX);
         if (len < (int)ETH_HDR)
@@ -2423,15 +2669,18 @@ void net_poll(void)
         } else if (type == 0x0800u) {
             const uint8_t *ip = rx_frame + ETH_HDR;
             uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+            uint32_t l4 = ip_payload_len(ip, (uint32_t)len - ETH_HDR);
             int ours = 1;
             for (int i = 0; i < 4; i++)
                 if (ip[16 + i] != my_ip[i])
                     ours = 0;
-            if (ours && ihl >= 20u && (uint32_t)len >= ETH_HDR + ihl + 8u &&
+            if (ours && ihl >= 20u && l4 >= 8u &&
                 ip[9] == 1u && ip[ihl] == 8u) {
                 n_icmp++;
                 answer_icmp(rx_frame, (uint32_t)len);
             } else {
+                if (ours && ihl >= 20u && l4 >= 8u)
+                    bg_ip_input(ip, ihl, l4);
                 n_other++;
             }
         } else {

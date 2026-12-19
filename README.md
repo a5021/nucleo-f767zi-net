@@ -34,8 +34,9 @@ Live regression against the board on the LAN (COM11, local servers on the PC):
 python tools/live_check.py [board_ip] [pc_ip] [gateway]
 ```
 
-It runs 16 checks: link, ping, DNS, traceroute, ping by name, SNTP, tcpecho,
-TFTP get/put, HTTP GET/POST, UDP send/listen, tcpserve, sniff, DHCP.
+It runs 23 checks: link, ping, DNS, traceroute, ping by name, SNTP, tcpecho,
+TFTP get/put, HTTP GET/POST, UDP send/listen, tcpserve, arp -a, mtr, tcpscan,
+tcprate tx/rx, netstat/background sockets, sniff with host/port filter, DHCP.
 
 ## Console
 
@@ -71,8 +72,9 @@ Network commands:
 | `httpget host [port] [path]` | HTTP/1.0 GET, prints headers and body, reports the status code, size and FNV-1a |
 | `httppost host [port] path [text...]` | HTTP/1.0 POST with a text body (up to 511 bytes), response as for GET |
 | `udpsend ip port text...` | send one UDP datagram (local port 5304) |
-| `udplisten [port] [secs]` | print incoming UDP datagrams on a port (default 5001, 5 s) |
-| `tcpserve [port] [secs]` | passive TCP echo server, accepts one connection (default 5000, 15 s) |
+| `udplisten [port] [secs] [bg]` | print incoming UDP datagrams on a port (default 5001, 5 s); `bg` binds a background socket |
+| `tcpserve [port] [secs] [bg]` | passive TCP echo server, accepts one connection (default 5000, 15 s); `bg` serves in the background |
+| `netstat` | interface, frame/ARP/ICMP counters, ARP table and socket table (background TCP/UDP sockets) |
 | `phyerr [secs]` | PHY/MAC error counters: link duty, MMC rx CRC/alignment, symbol errors |
 | `linkmon [secs]` | per-second link/energy duty, edges, up/down runs, reg 31 and BCR |
 | `loopback [mac\|phy\|phy10\|off] [count]` | internal loopback (MAC, PHY 100M or PHY 10M), compare returned frames byte for byte |
@@ -108,7 +110,7 @@ First working configuration, verified live on 2026-12-18 against a router
   HTTP and the older commands); every transmitted frame's IPv4/ICMP/TCP/UDP
   checksum is verified, the stubs pad short frames to 60 bytes, and the DNS,
   DHCP, LLDP TLV, ARP/ICMP responder and 2^32 sequence wrap cases are covered;
-- `tools/live_check.py` passes 16/16 checks against the board and the PC;
+- `tools/live_check.py` passes 23/23 checks against the board and the PC;
 - load: one-way UDP 1472 B payload 56.6 Mbit/s (23660/23660 datagrams, 0 loss);
   simultaneous board-to-PC echo traffic 44.0 Mbit/s each way, 18413/18413
   datagrams delivered (0 loss) with the link in half duplex. Forced full

@@ -157,6 +157,30 @@ int net_tcp_recv(struct net_tcp *c, net_tcp_sink sink, void *ctx,
 int net_tcp_recv_for(struct net_tcp *c, net_tcp_sink sink, void *ctx,
                      uint32_t duration_ms);
 void net_tcp_close(struct net_tcp *c, uint32_t timeout_ms);
+/* Wait for a TCP connection on port for duration_ms; echo the connection
+ * in the background from net_poll() until duration_ms expires.
+ * Returns 0 when started, -1 when busy or no free socket. */
+int net_tcp_echo_bg(uint16_t port, uint32_t duration_ms);
+/* Bind a background UDP listener port for duration_ms (datagrams are
+ * counted and their peer recorded; netstat shows the socket). */
+int net_udp_listen_bg(uint16_t port, uint32_t duration_ms);
+
+/* Socket table snapshot for netstat. */
+#define NET_SOCK_PROTO_TCP 6u
+#define NET_SOCK_PROTO_UDP 17u
+#define NET_SOCK_STATE_LISTEN 1u
+#define NET_SOCK_STATE_ESTABLISHED 2u
+#define NET_SOCK_STATE_UDP 3u
+struct net_sock_info {
+    uint8_t proto;
+    uint8_t state;
+    uint8_t rip[4];
+    uint16_t lport, rport;
+    uint32_t rx_bytes, tx_bytes;
+    uint32_t ttl_ms;
+};
+unsigned net_sock_table(struct net_sock_info *out, unsigned max);
+
 /* Read until the peer closes (FIN). 0 = closed in order, 2 = reset,
  * -1 = timeout. Needed when the length is not known in advance. */
 int net_tcp_recv_all(struct net_tcp *c, net_tcp_sink sink, void *ctx,

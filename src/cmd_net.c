@@ -1626,10 +1626,20 @@ int cmd_udplisten(int argc, char **argv)
         port = 5001u;
     if (secs < 1u || secs > 300u)
         secs = 5u;
+    int bg = (argc >= 4 && strcmp(argv[3], "bg") == 0);
 
     uint32_t t0 = g_ms;
     while (!eth_tx_ready() && g_ms - t0 < 6000u)
         eth_link_task();
+
+    if (bg) {
+        if (net_udp_listen_bg((uint16_t)port, secs * 1000u) != 0) {
+            uart_puts("udplisten: no free socket\r\n");
+            return 1;
+        }
+        uart_printf("udplisten: background port %u for %u s\r\n", port, secs);
+        return 0;
+    }
 
     struct udpl_ctx ctx = { 0 };
     uart_printf("udplisten: port %u for %u s\r\n", port, secs);
@@ -1646,10 +1656,21 @@ int cmd_tcpserve(int argc, char **argv)
         port = 5000u;
     if (secs < 1u || secs > 120u)
         secs = 15u;
+    int bg = (argc >= 4 && strcmp(argv[3], "bg") == 0);
 
     uint32_t t0 = g_ms;
     while (!eth_tx_ready() && g_ms - t0 < 6000u)
         eth_link_task();
+
+    if (bg) {
+        if (net_tcp_echo_bg((uint16_t)port, secs * 1000u) != 0) {
+            uart_puts("tcpserve: background server already running\r\n");
+            return 1;
+        }
+        uart_printf("tcpserve: background echo on port %u for %u s\r\n",
+                    port, secs);
+        return 0;
+    }
 
     uint32_t bytes = 0;
     uart_printf("tcpserve: echo on port %u, waiting up to %u s\r\n", port, secs);
@@ -2354,6 +2375,24 @@ int cmd_rxpin(int argc, char **argv)
     REG32(0x4002080Cu) = c_pupdr;
     return 0;
 }
+static void arp_dump_cache(void)
+{
+    static struct net_arp_show tab[8];
+    unsigned cnt = net_arp_table(tab, 8);
+    if (!cnt)
+        uart_puts("arp: cache empty\r\n");
+    for (unsigned i = 0; i < cnt; i++) {
+        uint32_t ttl = (tab[i].ttl_ms + 500u) / 1000u;
+        uart_printf(" %u.%u.%u.%u  %02x:%02x:%02x:%02x:%02x:%02x  ttl %u s\r\n",
+                    tab[i].ip[0], tab[i].ip[1], tab[i].ip[2], tab[i].ip[3],
+                    tab[i].mac[0], tab[i].mac[1], tab[i].mac[2],
+                    tab[i].mac[3], tab[i].mac[4], tab[i].mac[5],
+                    (unsigned)ttl);
+    }
+    if (cnt)
+        uart_printf("arp: %u entries\r\n", cnt);
+}
+
 int cmd_arp(int argc, char **argv)
 {
     static uint8_t rx[1600];
@@ -2365,20 +2404,7 @@ int cmd_arp(int argc, char **argv)
     int n;
 
     if (argc < 2 || word_is(argv[1], "-a") || word_is(argv[1], "a")) {
-        static struct net_arp_show tab[8];
-        unsigned cnt = net_arp_table(tab, 8);
-        if (!cnt)
-            uart_puts("arp: cache empty\r\n");
-        for (unsigned i = 0; i < cnt; i++) {
-            uint32_t ttl = (tab[i].ttl_ms + 500u) / 1000u;
-            uart_printf(" %u.%u.%u.%u  %02x:%02x:%02x:%02x:%02x:%02x  ttl %u s\r\n",
-                        tab[i].ip[0], tab[i].ip[1], tab[i].ip[2], tab[i].ip[3],
-                        tab[i].mac[0], tab[i].mac[1], tab[i].mac[2],
-                        tab[i].mac[3], tab[i].mac[4], tab[i].mac[5],
-                        (unsigned)ttl);
-        }
-        if (cnt)
-            uart_printf("arp: %u entries\r\n", cnt);
+        arp_dump_cache();
         return 0;
     }
     if (parse_ip(argv[1], ip) != 0) {
@@ -2431,6 +2457,71 @@ int cmd_arp(int argc, char **argv)
     uart_puts("no arp reply in 1.5 s\r\n");
     return 1;
 }
+
+static const char *sock_state_name(uint8_t state)
+{
+    switch (state) {
+    case NET_SOCK_STATE_LISTEN:      return "LISTEN";
+    case NET_SOCK_STATE_ESTABLISHED: return "ESTABLISHED";
+    case NET_SOCK_STATE_UDP:         return "UDP";
+    default:                         return "?";
+    }
+}
+
+int cmd_netstat(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+
+    const uint8_t *m = net_mac();
+    const uint8_t *ip = net_ip();
+    const uint8_t *mask = net_mask();
+    const uint8_t *gw = net_gateway();
+    const uint8_t *dns = net_dns();
+    uint32_t rxo, rxd, txo, txe, arp, icmp, other;
+
+    eth_stats(&rxo, &rxd, &txo, &txe);
+    net_counters(&arp, &icmp, &other);
+
+    uart_printf("mac  %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+                m[0], m[1], m[2], m[3], m[4], m[5]);
+    uart_printf("ip   %u.%u.%u.%u/%u.%u.%u.%u  gw %u.%u.%u.%u  dns %u.%u.%u.%u  link %s\r\n",
+                ip[0], ip[1], ip[2], ip[3],
+                mask[0], mask[1], mask[2], mask[3],
+                gw[0], gw[1], gw[2], gw[3],
+                dns[0], dns[1], dns[2], dns[3],
+                eth_link_up() ? "up" : "down");
+    uart_printf("frames rx %u (drop %u) tx %u (err %u) kick %u; arp %u icmp %u other %u\r\n",
+                (unsigned)rxo, (unsigned)rxd, (unsigned)txo, (unsigned)txe,
+                (unsigned)eth_link_kicks(), (unsigned)arp, (unsigned)icmp,
+                (unsigned)other);
+
+    uart_puts("arp table:\r\n");
+    arp_dump_cache();
+
+    static struct net_sock_info sk[8];
+    unsigned n = net_sock_table(sk, 8);
+    uart_printf("sockets: %u\r\n", n);
+    for (unsigned i = 0; i < n; i++) {
+        char local[24], remote[24];
+        snprintf(local, sizeof local, "%u.%u.%u.%u:%u",
+                 ip[0], ip[1], ip[2], ip[3], sk[i].lport);
+        if (sk[i].rport || sk[i].rip[0] || sk[i].rip[1] ||
+            sk[i].rip[2] || sk[i].rip[3])
+            snprintf(remote, sizeof remote, "%u.%u.%u.%u:%u",
+                     sk[i].rip[0], sk[i].rip[1], sk[i].rip[2], sk[i].rip[3],
+                     sk[i].rport);
+        else
+            snprintf(remote, sizeof remote, "*:*");
+        uart_printf(" %-3s %-21s -> %-21s %-11s rx %u tx %u ttl %u s\r\n",
+                    sk[i].proto == NET_SOCK_PROTO_TCP ? "tcp" : "udp",
+                    local, remote, sock_state_name(sk[i].state),
+                    (unsigned)sk[i].rx_bytes, (unsigned)sk[i].tx_bytes,
+                    (unsigned)((sk[i].ttl_ms + 500u) / 1000u));
+    }
+    return 0;
+}
+
 int cmd_pins(int argc, char **argv)
 {
     uint32_t step = (argc >= 2) ? decarg(argv[1]) : 0u;
